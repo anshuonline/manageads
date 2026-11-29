@@ -357,20 +357,50 @@ if ($bookingsResult) {
     }
 }
 
-// Feedback data
+// Feedback data & stats
 $feedbacks = [];
 $avg_rating = 0;
 $total_feedbacks = 0;
-$feedbackResult = $conn->query("SELECT * FROM user_feedback ORDER BY created_at DESC");
-if ($feedbackResult) {
-    $total_rating_sum = 0;
-    while($row = $feedbackResult->fetch_assoc()) {
-        $feedbacks[] = $row;
-        $total_rating_sum += (int)$row['rating'];
+$feedbackStatRes = $conn->query("SELECT COUNT(*) as total, AVG(rating) as avg_rating FROM user_feedback");
+if ($feedbackStatRes && $row = $feedbackStatRes->fetch_assoc()) {
+    $total_feedbacks = (int)$row['total'];
+    $avg_rating = $row['avg_rating'] !== null ? round((float)$row['avg_rating'], 1) : 0;
+}
+
+// Feedback Pagination & Filters
+$feedback_page = isset($_GET['p']) ? max(1, (int)$_GET['p']) : 1;
+$feedback_limit = 12;
+$filter_rating = isset($_GET['rating']) && $_GET['rating'] !== '' ? (int)$_GET['rating'] : 0;
+$feedback_search = isset($_GET['q']) ? trim($_GET['q']) : '';
+
+$feedback_where = [];
+if ($filter_rating >= 1 && $filter_rating <= 5) {
+    $feedback_where[] = "rating = " . $filter_rating;
+}
+if (!empty($feedback_search)) {
+    $esc_search = $conn->real_escape_string($feedback_search);
+    $feedback_where[] = "(user_name LIKE '%$esc_search%' OR suggestion LIKE '%$esc_search%' OR location LIKE '%$esc_search%')";
+}
+$feedback_where_sql = !empty($feedback_where) ? (" WHERE " . implode(" AND ", $feedback_where)) : "";
+
+$filtered_feedbacks_count = $total_feedbacks;
+if (!empty($feedback_where_sql)) {
+    $fCountRes = $conn->query("SELECT COUNT(*) as cnt FROM user_feedback" . $feedback_where_sql);
+    if ($fCountRes && $fcRow = $fCountRes->fetch_assoc()) {
+        $filtered_feedbacks_count = (int)$fcRow['cnt'];
     }
-    $total_feedbacks = count($feedbacks);
-    if ($total_feedbacks > 0) {
-        $avg_rating = round($total_rating_sum / $total_feedbacks, 1);
+}
+
+$feedback_total_pages = $filtered_feedbacks_count > 0 ? ceil($filtered_feedbacks_count / $feedback_limit) : 1;
+if ($feedback_page > $feedback_total_pages) $feedback_page = $feedback_total_pages;
+$feedback_offset = ($feedback_page - 1) * $feedback_limit;
+
+if ($is_feedback_page && $filtered_feedbacks_count > 0) {
+    $feedbackResult = $conn->query("SELECT * FROM user_feedback" . $feedback_where_sql . " ORDER BY created_at DESC LIMIT $feedback_limit OFFSET $feedback_offset");
+    if ($feedbackResult) {
+        while($row = $feedbackResult->fetch_assoc()) {
+            $feedbacks[] = $row;
+        }
     }
 }
 
@@ -1639,6 +1669,38 @@ if ($is_spin_stats_page) {
                             </div>
                         </div>
 
+                        <!-- Filter & Search Bar -->
+                        <div class="bg-white/[0.02] p-3 rounded-2xl border border-white/[0.06]">
+                            <form method="GET" class="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                                <input type="hidden" name="page" value="feedback">
+                                
+                                <div class="relative flex-1">
+                                    <i class="fas fa-search absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-500 text-xs"></i>
+                                    <input type="text" name="q" value="<?php echo htmlspecialchars($feedback_search); ?>" placeholder="Search by name, location, or feedback content..." class="w-full bg-white/[0.04] border border-white/[0.08] rounded-xl pl-9 pr-3 py-2 text-xs text-white placeholder-gray-500 focus:outline-none focus:border-white/30 transition">
+                                </div>
+
+                                <div class="flex items-center gap-2">
+                                    <select name="rating" class="bg-black border border-white/[0.08] rounded-xl px-3 py-2 text-xs text-gray-300 focus:outline-none focus:border-white/30 transition cursor-pointer">
+                                        <option value="" <?php echo $filter_rating === 0 ? 'selected' : ''; ?>>All Star Ratings</option>
+                                        <option value="5" <?php echo $filter_rating === 5 ? 'selected' : ''; ?>>5 Stars ★★★★★</option>
+                                        <option value="4" <?php echo $filter_rating === 4 ? 'selected' : ''; ?>>4 Stars ★★★★</option>
+                                        <option value="3" <?php echo $filter_rating === 3 ? 'selected' : ''; ?>>3 Stars ★★★</option>
+                                        <option value="2" <?php echo $filter_rating === 2 ? 'selected' : ''; ?>>2 Stars ★★</option>
+                                        <option value="1" <?php echo $filter_rating === 1 ? 'selected' : ''; ?>>1 Star ★</option>
+                                    </select>
+
+                                    <button type="submit" class="px-4 py-2 rounded-xl bg-white text-black font-semibold text-xs hover:bg-gray-200 transition">
+                                        Filter
+                                    </button>
+                                    <?php if(!empty($feedback_search) || $filter_rating > 0): ?>
+                                        <a href="?page=feedback" class="px-3 py-2 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-400 hover:text-white border border-white/[0.08] text-xs transition text-center">
+                                            Clear
+                                        </a>
+                                    <?php endif; ?>
+                                </div>
+                            </form>
+                        </div>
+
                         <!-- Feedback Cards Grid -->
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                             <?php if(count($feedbacks) === 0): ?>
@@ -1654,7 +1716,7 @@ if ($is_spin_stats_page) {
                                                 <div>
                                                     <div class="font-bold text-white text-sm"><?php echo htmlspecialchars($f['user_name'] ?? 'Anonymous Guest'); ?></div>
                                                     <div class="text-[10px] text-gray-500 font-mono mt-0.5">
-                                                        <i class="fas fa-location-dot text-purple-400 mr-1"></i><?php echo htmlspecialchars($f['location'] ?? 'India'); ?> · <?php echo date('M d, Y h:i A', strtotime($f['created_at'])); ?>
+                                                        <i class="fas fa-location-dot text-red-500 mr-1"></i><?php echo htmlspecialchars($f['location'] ?? 'India'); ?> · <?php echo date('M d, Y h:i A', strtotime($f['created_at'])); ?>
                                                     </div>
                                                 </div>
                                                 <div class="text-yellow-400 text-xs flex gap-0.5">
@@ -1683,6 +1745,91 @@ if ($is_spin_stats_page) {
                                 <?php endforeach; ?>
                             <?php endif; ?>
                         </div>
+
+                        <!-- Pagination Bar -->
+                        <?php if($feedback_total_pages > 1): ?>
+                            <?php
+                                $fb_params = ['page' => 'feedback'];
+                                if ($filter_rating > 0) $fb_params['rating'] = $filter_rating;
+                                if (!empty($feedback_search)) $fb_params['q'] = $feedback_search;
+                                
+                                $buildFbPageUrl = function($pageNum) use ($fb_params) {
+                                    $p = $fb_params;
+                                    $p['p'] = $pageNum;
+                                    return '?' . http_build_query($p);
+                                };
+                            ?>
+                            <div class="amoled-card p-4 rounded-2xl flex flex-col sm:flex-row items-center justify-between gap-4 border border-white/[0.06] text-xs">
+                                <div class="text-gray-400 font-mono">
+                                    Showing <span class="text-white font-semibold"><?php echo ($feedback_offset + 1); ?></span> to 
+                                    <span class="text-white font-semibold"><?php echo min($feedback_offset + count($feedbacks), $filtered_feedbacks_count); ?></span> of 
+                                    <span class="text-white font-semibold"><?php echo $filtered_feedbacks_count; ?></span> feedbacks 
+                                    (Page <span class="text-white font-semibold"><?php echo $feedback_page; ?></span> of <span class="text-white font-semibold"><?php echo $feedback_total_pages; ?></span>)
+                                </div>
+
+                                <div class="flex items-center gap-1.5 flex-wrap justify-center">
+                                    <!-- Prev Button -->
+                                    <?php if($feedback_page > 1): ?>
+                                        <a href="<?php echo $buildFbPageUrl($feedback_page - 1); ?>" class="px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-white border border-white/[0.08] transition flex items-center gap-1 font-medium">
+                                            <i class="fas fa-chevron-left text-[10px]"></i>
+                                            <span>Prev</span>
+                                        </a>
+                                    <?php else: ?>
+                                        <span class="px-3 py-1.5 rounded-xl bg-white/[0.02] text-gray-600 border border-white/[0.04] cursor-not-allowed flex items-center gap-1 font-medium">
+                                            <i class="fas fa-chevron-left text-[10px]"></i>
+                                            <span>Prev</span>
+                                        </span>
+                                    <?php endif; ?>
+
+                                    <!-- Page Number Buttons -->
+                                    <?php
+                                        $start_p = max(1, $feedback_page - 2);
+                                        $end_p = min($feedback_total_pages, $feedback_page + 2);
+                                        if ($start_p > 1) {
+                                            echo '<a href="' . $buildFbPageUrl(1) . '" class="w-8 h-8 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-300 border border-white/[0.08] transition flex items-center justify-center font-mono font-medium">1</a>';
+                                            if ($start_p > 2) {
+                                                echo '<span class="text-gray-600 px-1">...</span>';
+                                            }
+                                        }
+
+                                        for($p = $start_p; $p <= $end_p; $p++):
+                                            $is_curr = ($p === $feedback_page);
+                                    ?>
+                                        <?php if($is_curr): ?>
+                                            <span class="w-8 h-8 rounded-xl bg-white text-black font-mono font-bold flex items-center justify-center shadow-sm">
+                                                <?php echo $p; ?>
+                                            </span>
+                                        <?php else: ?>
+                                            <a href="<?php echo $buildFbPageUrl($p); ?>" class="w-8 h-8 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-300 border border-white/[0.08] transition flex items-center justify-center font-mono font-medium">
+                                                <?php echo $p; ?>
+                                            </a>
+                                        <?php endif; ?>
+                                    <?php endfor; ?>
+
+                                    <?php
+                                        if ($end_p < $feedback_total_pages) {
+                                            if ($end_p < $feedback_total_pages - 1) {
+                                                echo '<span class="text-gray-600 px-1">...</span>';
+                                            }
+                                            echo '<a href="' . $buildFbPageUrl($feedback_total_pages) . '" class="w-8 h-8 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-gray-300 border border-white/[0.08] transition flex items-center justify-center font-mono font-medium">' . $feedback_total_pages . '</a>';
+                                        }
+                                    ?>
+
+                                    <!-- Next Button -->
+                                    <?php if($feedback_page < $feedback_total_pages): ?>
+                                        <a href="<?php echo $buildFbPageUrl($feedback_page + 1); ?>" class="px-3 py-1.5 rounded-xl bg-white/[0.04] hover:bg-white/[0.08] text-white border border-white/[0.08] transition flex items-center gap-1 font-medium">
+                                            <span>Next</span>
+                                            <i class="fas fa-chevron-right text-[10px]"></i>
+                                        </a>
+                                    <?php else: ?>
+                                        <span class="px-3 py-1.5 rounded-xl bg-white/[0.02] text-gray-600 border border-white/[0.04] cursor-not-allowed flex items-center gap-1 font-medium">
+                                            <span>Next</span>
+                                            <i class="fas fa-chevron-right text-[10px]"></i>
+                                        </span>
+                                    <?php endif; ?>
+                                </div>
+                            </div>
+                        <?php endif; ?>
 
                     </div>
 
