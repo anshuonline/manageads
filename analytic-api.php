@@ -903,9 +903,17 @@ elseif ($action === 'getAnalytics') {
     if ($res) while($row = $res->fetch_assoc()) $analytics['top_users'][] = $row;
     
     // Get Complete User Profiles Details for Detailed Display
-    $res = $conn->query("SELECT email, display_name, photo_url, created_at, updated_at FROM user_profiles ORDER BY created_at DESC LIMIT 500");
+    $res = $conn->query("SELECT email, display_name, photo_url, created_at, updated_at, 
+        CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password,
+        security_question 
+        FROM user_profiles ORDER BY created_at DESC LIMIT 500");
     $analytics['detailed_users'] = [];
-    if ($res) while($row = $res->fetch_assoc()) $analytics['detailed_users'][] = $row;
+    if ($res) {
+        while($row = $res->fetch_assoc()) {
+            $row['has_password'] = (int)($row['has_password'] ?? 0);
+            $analytics['detailed_users'][] = $row;
+        }
+    }
     
     // Get User Growth (Signups per day)
     $res = $conn->query("SELECT DATE(created_at) as join_date, COUNT(*) as new_users FROM user_profiles GROUP BY DATE(created_at) ORDER BY join_date ASC");
@@ -915,6 +923,13 @@ elseif ($action === 'getAnalytics') {
     $res = $conn->query("SELECT COUNT(*) as total FROM user_profiles");
     if ($res && $row = $res->fetch_assoc()) {
         $analytics['summary']['total_users'] = (int)$row['total'];
+    }
+
+    // Get Total Users With Password Set
+    $res = $conn->query("SELECT COUNT(*) as total_with_pwd FROM user_profiles WHERE password_hash IS NOT NULL AND password_hash != ''");
+    $analytics['summary']['users_with_password'] = 0;
+    if ($res && $row = $res->fetch_assoc()) {
+        $analytics['summary']['users_with_password'] = (int)$row['total_with_pwd'];
     }
     
     // Get Daily Active Users (Updated in the last 24 hours)
@@ -2235,6 +2250,43 @@ elseif ($action === 'getLoginLogs') {
         }
     }
     echo json_encode(['status' => 'success', 'data' => $logs]);
+    exit();
+}
+
+elseif ($action === 'resetUserPassword') {
+    $pwd = $_GET['pwd'] ?? ($input['pwd'] ?? '');
+    if (!verifyAdminAuth($conn, $pwd)) returnError("Unauthorized: Admin authorization failed");
+
+    $targetEmail = trim($input['target_email'] ?? ($_POST['target_email'] ?? ''));
+    $newPassword = trim($input['new_password'] ?? ($_POST['new_password'] ?? ''));
+
+    if (empty($targetEmail)) {
+        returnError("Target email is required");
+    }
+    if (strlen($newPassword) < 6) {
+        returnError("Password must be at least 6 characters long");
+    }
+
+    $cleanEmail = $conn->real_escape_string($targetEmail);
+    $checkUser = $conn->query("SELECT email FROM user_profiles WHERE email = '$cleanEmail' LIMIT 1");
+    if (!$checkUser || $checkUser->num_rows === 0) {
+        returnError("User not found with email: " . $targetEmail);
+    }
+
+    $pwHash = md5($newPassword);
+    $update = $conn->query("UPDATE user_profiles SET password_hash = '$pwHash', updated_at = NOW() WHERE email = '$cleanEmail'");
+    if ($update) {
+        echo json_encode([
+            'status' => 'success',
+            'message' => 'Password reset successfully for ' . $targetEmail,
+            'data' => [
+                'email' => $targetEmail,
+                'has_password' => 1
+            ]
+        ]);
+    } else {
+        returnError("Failed to update password: " . $conn->error);
+    }
     exit();
 }
 
