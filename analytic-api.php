@@ -838,6 +838,12 @@ elseif ($action === 'getAnalytics') {
     if (!$forceRefresh) {
         $cached = getAnalyticsSnapshotCache($cacheKey, 7200);
         if ($cached !== null) {
+            // Self-heal stale caches missing new schema properties
+            if (!isset($cached['summary']['users_with_password']) || (isset($cached['detailed_users'][0]) && !isset($cached['detailed_users'][0]['has_password']))) {
+                $cached = null;
+            }
+        }
+        if ($cached !== null) {
             $meta = $cached['_cache_meta'] ?? [];
             unset($cached['_cache_meta']);
             $cached['snapshot_meta'] = $meta;
