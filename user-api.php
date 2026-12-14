@@ -261,7 +261,7 @@ if ($action === 'getProfile') {
     $name = isset($_GET['name']) ? $conn->real_escape_string(trim($_GET['name'])) : $conn->real_escape_string($fbUser['name']);
     $photo = isset($_GET['photo']) ? $conn->real_escape_string(trim($_GET['photo'])) : $conn->real_escape_string($fbUser['picture']);
 
-    $sql = "SELECT display_name, photo_url, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays FROM user_profiles WHERE email = '$email'";
+    $sql = "SELECT display_name, photo_url, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays, CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password FROM user_profiles WHERE email = '$email'";
     $result = $conn->query($sql);
 
     if ($result && $result->num_rows > 0) {
@@ -300,6 +300,8 @@ if ($action === 'getProfile') {
             @$conn->query("UPDATE user_profiles SET total_plays = $totalPlays WHERE email = '$email'");
         }
 
+        $hasPassword = ((int)($row['has_password'] ?? 0) === 1);
+
         echo json_encode([
             "status" => "success",
             "display_name" => $row['display_name'],
@@ -308,7 +310,9 @@ if ($action === 'getProfile') {
             "liked_songs" => json_decode($row['liked_songs']),
             "recent_plays" => $recentPlays,
             "listening_preferences" => json_decode($row['listening_preferences']),
-            "total_plays" => $totalPlays
+            "total_plays" => $totalPlays,
+            "has_password" => $hasPassword,
+            "hasPassword" => $hasPassword
         ]);
     } else {
         // Auto-create user in DB on first-time signup
