@@ -20,6 +20,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/firebase_auth.php';
 $conn->set_charset("utf8mb4");
+@$conn->query("SET time_zone = '+05:30'");
 
 $action = $_GET['action'] ?? '';
 $data = json_decode(file_get_contents('php://input'), true) ?: [];
@@ -421,14 +422,14 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
-                                       DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
+                                       DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                 FROM gt_chat_messages WHERE id > ? ORDER BY id ASC LIMIT ?");
         $stmt->bind_param("ii", $after_id, $limit);
     } else {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
-                                       DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
+                                       DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                 FROM (SELECT * FROM gt_chat_messages ORDER BY id DESC LIMIT ?) recent
                                 ORDER BY id ASC");
         $stmt->bind_param("i", $limit);
@@ -543,7 +544,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
                                    reply_to_id, reply_to_name, reply_to_message,
                                    song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
-                                   DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
+                                   DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                             FROM gt_chat_messages WHERE id = ?");
     $stmt->bind_param("i", $newId);
     $stmt->execute();
@@ -580,7 +581,7 @@ if ($action === 'admin_overview' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     chat_require_admin($conn, $data);
     $messages = [];
     $res = $conn->query("SELECT id, user_uid, user_name, user_avatar, user_email, message, song_title, gif_url,
-                                DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
+                                DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                          FROM gt_chat_messages ORDER BY id DESC LIMIT 100");
     if ($res) { while ($r = $res->fetch_assoc()) { $r['id'] = intval($r['id']); $messages[] = $r; } }
 
@@ -592,7 +593,7 @@ if ($action === 'admin_overview' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     if ($mRes) { while ($r = $mRes->fetch_assoc()) { $r['remaining_seconds'] = intval($r['remaining_seconds']); $mutes[] = $r; } }
 
     $bans = [];
-    $bRes = @$conn->query("SELECT id, ip_address, user_uid, reason, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
+    $bRes = @$conn->query("SELECT id, ip_address, user_uid, reason, DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                            FROM gt_chat_bans ORDER BY id DESC LIMIT 100");
     if ($bRes) { while ($r = $bRes->fetch_assoc()) { $r['id'] = intval($r['id']); $bans[] = $r; } }
 
