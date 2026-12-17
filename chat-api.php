@@ -535,23 +535,9 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     respond(200, ["status" => "success", "message" => $saved]);
 }
 
-// ── POST delete own message ──────────────────────────────────
+// ── POST delete own message (disabled — moderators only) ────
 if ($action === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    chat_require_not_banned($conn);
-    $id  = intval($data['id'] ?? 0);
-    $uid = clean_text($data['user_uid'] ?? '', 128);
-    if ($id <= 0 || $uid === '') {
-        respond(400, ["status" => "error", "message" => "Invalid request."]);
-    }
-    $stmt = $conn->prepare("DELETE FROM gt_chat_messages WHERE id = ? AND user_uid = ?");
-    $stmt->bind_param("is", $id, $uid);
-    $stmt->execute();
-    $deleted = $stmt->affected_rows > 0;
-    $stmt->close();
-    respond($deleted ? 200 : 404, [
-        "status" => $deleted ? "success" : "error",
-        "message" => $deleted ? "Deleted" : "Message not found (you can only delete your own messages).",
-    ]);
+    respond(403, ["status" => "error", "message" => "Users cannot delete chat messages. Contact a moderator."]);
 }
 
 // ── Admin: Chat Manage Overview ──────────────────────────────
