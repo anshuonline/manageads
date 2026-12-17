@@ -517,21 +517,22 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
 
+    $msgVal      = $message !== '' ? $message : null;
+    $songIdVal   = $songVideoId !== '' ? $songVideoId : null;
     $songTitle   = $song ? clean_text($song['title'] ?? '', 300) : null;
     $songChannel = $song ? clean_text($song['channelTitle'] ?? '', 200) : null;
     $songThumb   = $song ? clean_text($song['thumbnail'] ?? '', 500) : null;
-    $songDur     = $song ? intval($song['duration'] ?? 0) : 0;
-    $empty       = null;
+    $songDur     = $song ? intval($song['duration'] ?? 0) : null;
     $stmt = $conn->prepare("INSERT INTO gt_chat_messages
         (user_uid, user_name, user_avatar, user_email, message, reply_to_id, reply_to_name, reply_to_message,
          song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     $replyIdVal = $replyTo > 0 ? $replyTo : null;
-    $stmt->bind_param("sssssisssissis",
+    $stmt->bind_param("sssssissssssis",
         $uid, $name, $avatar, $email,
-        $message !== '' ? $message : $empty,
+        $msgVal,
         $replyIdVal, $replyToName, $replySnippet,
-        $songVideoId !== '' ? $songVideoId : $empty,
+        $songIdVal,
         $songTitle, $songChannel, $songThumb, $songDur, $gifUrl
     );
     if (!$stmt->execute()) {
