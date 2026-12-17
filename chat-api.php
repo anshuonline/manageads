@@ -15,6 +15,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 }
 
 require_once __DIR__ . '/config.php';
+require_once __DIR__ . '/firebase_auth.php';
 $conn->set_charset("utf8mb4");
 
 $action = $_GET['action'] ?? '';
@@ -361,15 +362,10 @@ function require_login(mysqli $conn, array $data) {
     if ($uid === '' || $name === '') {
         respond(401, ["status" => "error", "message" => "Please sign in to chat."]);
     }
-    $auth = $_SERVER['HTTP_AUTHORIZATION'] ?? '';
-    if (preg_match('/Bearer\s+(.+)/i', $auth, $m)) {
-        $token = trim($m[1]);
-        $info = @file_get_contents('https://oauth2.googleapis.com/tokeninfo?id_token=' . urlencode($token));
-        if ($info === false) {
-            respond(401, ["status" => "error", "message" => "Invalid session. Please sign in again."]);
-        }
-        $parsed = json_decode($info, true);
-        if (empty($parsed['email']) && empty($parsed['sub'])) {
+    $token = function_exists('gtGetBearerToken') ? gtGetBearerToken() : null;
+    if ($token) {
+        $verified = gtVerifyFirebaseToken($token);
+        if (!$verified || (empty($verified['uid']) && empty($verified['email']))) {
             respond(401, ["status" => "error", "message" => "Invalid session. Please sign in again."]);
         }
     }
