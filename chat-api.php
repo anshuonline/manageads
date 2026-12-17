@@ -580,7 +580,7 @@ if ($action === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 if ($action === 'admin_overview' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     chat_require_admin($conn, $data);
     $messages = [];
-    $res = $conn->query("SELECT id, user_uid, user_name, user_avatar, user_email, message, song_title,
+    $res = $conn->query("SELECT id, user_uid, user_name, user_avatar, user_email, message, song_title, gif_url,
                                 DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%sZ') AS created_at
                          FROM gt_chat_messages ORDER BY id DESC LIMIT 100");
     if ($res) { while ($r = $res->fetch_assoc()) { $r['id'] = intval($r['id']); $messages[] = $r; } }
