@@ -445,12 +445,33 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
     $stmt->close();
 
+    $checkUid = clean_text($_GET['uid'] ?? '', 128);
+    $myMute = ["muted" => false];
+    if ($checkUid !== '') {
+        $mStmt = @$conn->prepare("SELECT GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), muted_until)) AS remaining_seconds, reason
+                                  FROM gt_chat_mutes WHERE user_uid = ? AND muted_until > NOW() LIMIT 1");
+        if ($mStmt) {
+            $mStmt->bind_param("s", $checkUid);
+            $mStmt->execute();
+            $mRow = $mStmt->get_result()->fetch_assoc();
+            $mStmt->close();
+            if ($mRow) {
+                $myMute = [
+                    "muted" => true,
+                    "remaining_seconds" => intval($mRow['remaining_seconds']),
+                    "reason" => $mRow['reason'] ?: "Muted",
+                ];
+            }
+        }
+    }
+
     respond(200, [
         "status" => "success",
         "messages" => $messages,
         "deleted_ids" => [],
         "mod_profile" => chat_get_mod_profile($conn),
         "bad_words_override" => chat_get_keyword_overrides($conn),
+        "my_mute" => $myMute,
     ]);
 }
 
@@ -533,6 +554,20 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $saved['song_duration'] = $saved['song_duration'] !== null ? intval($saved['song_duration']) : null;
 
     respond(200, ["status" => "success", "message" => $saved]);
+}
+
+if ($action === 'automod_mute' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    chat_require_not_banned($conn);
+    $uid = clean_text($data['user_uid'] ?? '', 128);
+    $secs = max(60, min(3600, intval($data['remaining_seconds'] ?? 300)));
+    $reason = clean_text($data['reason'] ?? 'Auto-muted by GTMod', 255);
+    if ($uid === '') respond(400, ["status" => "error", "message" => "user_uid required."]);
+    $until = time() + $secs;
+    $stmt = @$conn->prepare("INSERT INTO gt_chat_mutes (user_uid, muted_until, reason, strikes, last_strike_at)
+                             VALUES (?, FROM_UNIXTIME(?), ?, 0, NOW())
+                             ON DUPLICATE KEY UPDATE muted_until = VALUES(muted_until), reason = VALUES(reason), strikes = 0");
+    if ($stmt) { $stmt->bind_param("sis", $uid, $until, $reason); $stmt->execute(); $stmt->close(); }
+    respond(200, ["status" => "success"]);
 }
 
 // ── POST delete own message (disabled — moderators only) ────
