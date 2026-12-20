@@ -540,6 +540,72 @@ if ($action === 'save_blocked_content' && $_SERVER['REQUEST_METHOD'] === 'POST')
     exit();
 }
 
+// ── Home Feed Announcements ──────────────────────────────────────────────────
+
+if ($action === 'get_announcements') {
+    header("Cache-Control: public, max-age=60");
+    $res = $conn->query("SELECT setting_value FROM app_settings WHERE setting_key = 'home_announcements' LIMIT 1");
+    if ($res && $res->num_rows > 0) {
+        $row = $res->fetch_assoc();
+        $decoded = json_decode($row['setting_value'] ?: '[]', true);
+        if (!is_array($decoded)) $decoded = [];
+        echo json_encode(["status" => "success", "announcements" => $decoded]);
+    } else {
+        echo json_encode(["status" => "success", "announcements" => []]);
+    }
+    exit();
+}
+
+if ($action === 'save_announcements' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    requireManageGtAdmin();
+    if (!isset($data['announcements']) || !is_array($data['announcements'])) {
+        http_response_code(400);
+        echo json_encode(["status" => "error", "message" => "Invalid payload — missing announcements array"]);
+        exit();
+    }
+    $clean = [];
+    foreach ($data['announcements'] as $item) {
+        if (!is_array($item)) continue;
+        $title = trim(strval($item['title'] ?? ''));
+        $message = trim(strval($item['message'] ?? ''));
+        if ($title === '' && $message === '') continue;
+        $allowedTypes = ['update', 'feature', 'event', 'maintenance', 'notice'];
+        $type = strtolower(trim(strval($item['type'] ?? 'update')));
+        if (!in_array($type, $allowedTypes, true)) $type = 'update';
+        $linkUrl = trim(strval($item['linkUrl'] ?? ''));
+        if ($linkUrl !== '' && !preg_match('/^(\/|https?:\/\/)/i', $linkUrl)) {
+            $linkUrl = '';
+        }
+        $clean[] = [
+            'id'        => trim(strval($item['id'] ?? uniqid('ann_'))),
+            'title'     => mb_substr($title, 0, 140),
+            'message'   => mb_substr($message, 0, 600),
+            'type'      => $type,
+            'sender'    => mb_substr(trim(strval($item['sender'] ?? 'Team GanaTube')) ?: 'Team GanaTube', 0, 60),
+            'linkLabel' => mb_substr(trim(strval($item['linkLabel'] ?? '')), 0, 40),
+            'linkUrl'   => mb_substr($linkUrl, 0, 300),
+            'isActive'  => !empty($item['isActive']),
+            'isPinned'  => !empty($item['isPinned']),
+            'createdAt' => trim(strval($item['createdAt'] ?? date('c'))),
+            'updatedAt' => date('c'),
+        ];
+    }
+    $json_data = $conn->real_escape_string(json_encode(array_values($clean), JSON_UNESCAPED_UNICODE));
+    $sql = "INSERT INTO app_settings (setting_key, setting_value) VALUES ('home_announcements', '$json_data')
+            ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)";
+    if ($conn->query($sql) === TRUE) {
+        echo json_encode([
+            "status" => "success",
+            "message" => "Announcements saved successfully!",
+            "announcements" => array_values($clean),
+        ]);
+    } else {
+        http_response_code(500);
+        echo json_encode(["status" => "error", "message" => "Failed to save announcements to database."]);
+    }
+    exit();
+}
+
 // ── Image Upload ──────────────────────────────────────────────────────────────
 
 if ($action === 'upload_image' && $_SERVER['REQUEST_METHOD'] === 'POST') {
