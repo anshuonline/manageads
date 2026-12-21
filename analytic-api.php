@@ -912,7 +912,7 @@ elseif ($action === 'getAnalytics') {
     $res = $conn->query("SELECT email, display_name, photo_url, created_at, updated_at, 
         CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password,
         security_question 
-        FROM user_profiles ORDER BY created_at DESC LIMIT 500");
+        FROM user_profiles ORDER BY created_at DESC");
     $analytics['detailed_users'] = [];
     if ($res) {
         while($row = $res->fetch_assoc()) {
