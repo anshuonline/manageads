@@ -392,35 +392,65 @@ elseif ($action === 'updateUsername') {
     $fbUser = gtRequireFirebaseUser();
     $data = json_decode(file_get_contents("php://input"), true);
     $email = $conn->real_escape_string($fbUser['email']);
-    $display_name = isset($data['display_name']) ? $conn->real_escape_string($data['display_name']) : '';
-    $auto = isset($data['auto']) ? $data['auto'] : false;
+    $raw_name = isset($data['display_name']) ? trim((string)$data['display_name']) : '';
+    $display_name = $raw_name;
+    $auto = !empty($data['auto']);
     
-    if (empty($display_name)) {
+    if (empty($raw_name)) {
         echo json_encode(["status" => "error", "message" => "display_name is required"]);
         exit;
     }
 
-    $base_name = $display_name;
+    $base_name = $raw_name;
     $success = false;
     $attempts = 0;
     
     while (!$success && $attempts < 10) {
-        $sql = "INSERT INTO user_profiles (email, display_name) VALUES ('$email', '$display_name')
+        $attempts++;
+        $esc_name = $conn->real_escape_string($display_name);
+
+        // Explicit case-insensitive availability check first (prevents hang in non-exception mysqli mode)
+        $chk = $conn->query("SELECT email FROM user_profiles WHERE LOWER(display_name) = LOWER('$esc_name') AND LOWER(email) != LOWER('$email') LIMIT 1");
+        if ($chk && $chk->num_rows > 0) {
+            if ($auto) {
+                $display_name = $base_name . '-' . mt_rand(100, 9999);
+                continue;
+            } else {
+                echo json_encode(["status" => "error", "code" => "username_taken", "message" => "Username is already taken. Please try another one."]);
+                exit;
+            }
+        }
+
+        $sql = "INSERT INTO user_profiles (email, display_name) VALUES ('$email', '$esc_name')
                 ON DUPLICATE KEY UPDATE display_name = VALUES(display_name)";
 
         try {
-            if ($conn->query($sql) === TRUE) {
+            $res = $conn->query($sql);
+            if ($res === TRUE) {
                 $success = true;
                 echo json_encode(["status" => "success", "message" => "Username updated in DB", "display_name" => $display_name]);
                 exit;
+            } else {
+                if ($conn->errno == 1062 || (strpos((string)$conn->error, 'Duplicate entry') !== false)) {
+                    if ($auto) {
+                        $display_name = $base_name . '-' . mt_rand(100, 9999);
+                        continue;
+                    } else {
+                        echo json_encode(["status" => "error", "code" => "username_taken", "message" => "Username is already taken. Please try another one."]);
+                        exit;
+                    }
+                } else {
+                    echo json_encode(["status" => "error", "message" => "Error updating username: " . $conn->error]);
+                    exit;
+                }
             }
         } catch (Exception $e) {
             if ($conn->errno == 1062 || (strpos($e->getMessage(), 'Duplicate entry') !== false)) {
                 if ($auto) {
                     $display_name = $base_name . '-' . mt_rand(100, 9999);
-                    $attempts++;
+                    continue;
                 } else {
-                    echo json_encode(["status" => "error", "message" => "Username is already taken by another user."]);
+                    echo json_encode(["status" => "error", "code" => "username_taken", "message" => "Username is already taken. Please try another one."]);
                     exit;
                 }
             } else {
