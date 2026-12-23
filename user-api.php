@@ -484,6 +484,90 @@ elseif ($action === 'sendWelcomeEmail') {
         echo json_encode(["status" => "error", "message" => $mailRes['error']]);
     }
 }
+elseif ($action === 'leaderboard') {
+    // Allow Cloudflare Edge & Browser caching (5 min edge, 2 min browser)
+    header_remove('Pragma');
+    header_remove('Expires');
+    header("Cache-Control: public, max-age=120, s-maxage=300, stale-while-revalidate=60");
+    header("CDN-Cache-Control: max-age=300");
+
+    $limit = isset($_GET['limit']) ? (int)$_GET['limit'] : 20;
+    if ($limit < 1) $limit = 10;
+    if ($limit > 50) $limit = 50;
+
+    $reqEmailRaw = isset($_GET['email']) ? strtolower(trim((string)$_GET['email'])) : '';
+    $reqEmail = !empty($reqEmailRaw) ? $conn->real_escape_string($reqEmailRaw) : '';
+
+    // Private response only when caller specifically asks for personal email lookup
+    if (!empty($reqEmailRaw)) {
+        header("Cache-Control: private, max-age=60");
+        header_remove("CDN-Cache-Control");
+    }
+
+    $topSql = "SELECT email, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays, liked_songs
+               FROM user_profiles
+               WHERE COALESCE(total_plays, 0) > 0
+               ORDER BY total_plays DESC, email ASC
+               LIMIT $limit";
+    $topRes = $conn->query($topSql);
+
+    $leaders = [];
+    $rank = 0;
+    $myRank = null;
+    $myPlays = 0;
+
+    if ($topRes && $topRes->num_rows > 0) {
+        while ($row = $topRes->fetch_assoc()) {
+            $rank++;
+            $emailLower = strtolower((string)$row['email']);
+            $rawName = trim((string)($row['display_name'] ?? ''));
+            if (empty($rawName)) {
+                $prefix = explode('@', $emailLower)[0];
+                $rawName = ucfirst(preg_replace('/[^a-zA-Z0-9 _.-]/', '', $prefix)) ?: 'Listener';
+            }
+            $likedArr = json_decode($row['liked_songs'] ?? '[]', true);
+            $likedCount = is_array($likedArr) ? count($likedArr) : 0;
+            $plays = (int)$row['total_plays'];
+            $isMe = (!empty($reqEmailRaw) && $emailLower === $reqEmailRaw);
+            if ($isMe) {
+                $myRank = $rank;
+                $myPlays = $plays;
+            }
+            $leaders[] = [
+                'rank' => $rank,
+                'name' => $rawName,
+                'photo_url' => $row['photo_url'] ?: null,
+                'total_plays' => $plays,
+                'liked_count' => $likedCount,
+                'uid' => substr(hash('sha256', $emailLower), 0, 12),
+                'is_me' => $isMe
+            ];
+        }
+    }
+
+    $totalRes = $conn->query("SELECT COUNT(*) AS cnt FROM user_profiles WHERE COALESCE(total_plays, 0) > 0");
+    $totalListeners = ($totalRes && ($tRow = $totalRes->fetch_assoc())) ? (int)$tRow['cnt'] : count($leaders);
+
+    if (!empty($reqEmail) && $myRank === null) {
+        $meRes = $conn->query("SELECT COALESCE(total_plays, 0) AS total_plays FROM user_profiles WHERE LOWER(email) = '$reqEmail' LIMIT 1");
+        if ($meRes && ($mRow = $meRes->fetch_assoc())) {
+            $myPlays = (int)$mRow['total_plays'];
+            if ($myPlays > 0) {
+                $rRes = $conn->query("SELECT COUNT(*) AS higher FROM user_profiles WHERE COALESCE(total_plays, 0) > $myPlays");
+                $higher = ($rRes && ($rRow = $rRes->fetch_assoc())) ? (int)$rRow['higher'] : 0;
+                $myRank = $higher + 1;
+            }
+        }
+    }
+
+    echo json_encode([
+        'status' => 'success',
+        'leaders' => $leaders,
+        'total_listeners' => $totalListeners,
+        'my_rank' => $myRank,
+        'my_plays' => $myPlays
+    ]);
+}
 else {
     echo json_encode(["status" => "error", "message" => "Invalid action"]);
 }
