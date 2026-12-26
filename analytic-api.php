@@ -2296,6 +2296,161 @@ elseif ($action === 'resetUserPassword') {
     exit();
 }
 
+elseif ($action === 'getClosedAccountsAnalytics') {
+    $pwd = $_GET['pwd'] ?? ($input['pwd'] ?? '');
+    if (!verifyAdminAuth($conn, $pwd)) returnError("Unauthorized: Admin authorization failed");
+
+    // Ensure table exists
+    @$conn->query("CREATE TABLE IF NOT EXISTS closed_accounts (
+        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        email VARCHAR(255) NOT NULL,
+        display_name VARCHAR(255) DEFAULT NULL,
+        reason VARCHAR(255) DEFAULT NULL,
+        reason_other TEXT DEFAULT NULL,
+        closed_at DATETIME NOT NULL,
+        reactivate_until DATETIME NOT NULL,
+        status ENUM('closed', 'reactivated', 'expired') NOT NULL DEFAULT 'closed',
+        reactivated_at DATETIME DEFAULT NULL,
+        updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+        INDEX idx_closed_email (email),
+        INDEX idx_closed_status (status)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+    // Mark any overdue closed accounts as expired (permanently closed after 60 days)
+    @$conn->query("UPDATE closed_accounts SET status = 'expired' WHERE status = 'closed' AND reactivate_until < NOW()");
+
+    // Helper for period counts
+    $periodStats = function($dateCond) use ($conn) {
+        $sql = "SELECT
+            COUNT(*) AS total_deactivated,
+            SUM(CASE WHEN status = 'closed' THEN 1 ELSE 0 END) AS active_closed,
+            SUM(CASE WHEN status = 'reactivated' THEN 1 ELSE 0 END) AS reactivated,
+            SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) AS permanently_deleted
+        FROM closed_accounts
+        WHERE $dateCond";
+        $res = $conn->query($sql);
+        $row = ($res && ($r = $res->fetch_assoc())) ? $r : [];
+        return [
+            'deactivated' => (int)($row['total_deactivated'] ?? 0),
+            'active_closed' => (int)($row['active_closed'] ?? 0),
+            'reactivated' => (int)($row['reactivated'] ?? 0),
+            'permanently_deleted' => (int)($row['permanently_deleted'] ?? 0)
+        ];
+    };
+
+    $stats = [
+        'this_week' => $periodStats("closed_at >= DATE_SUB(NOW(), INTERVAL 7 DAY)"),
+        'this_month' => $periodStats("YEAR(closed_at) = YEAR(NOW()) AND MONTH(closed_at) = MONTH(NOW())"),
+        'this_year' => $periodStats("YEAR(closed_at) = YEAR(NOW())"),
+        'all_time' => $periodStats("1=1")
+    ];
+
+    // Reason breakdown
+    $reasons = [];
+    $reasonRes = $conn->query("SELECT COALESCE(NULLIF(TRIM(reason), ''), 'Not specified') AS reason_label, COUNT(*) AS cnt
+                               FROM closed_accounts
+                               GROUP BY reason_label
+                               ORDER BY cnt DESC");
+    if ($reasonRes) {
+        while ($rr = $reasonRes->fetch_assoc()) {
+            $reasons[] = [
+                'reason' => $rr['reason_label'],
+                'count' => (int)$rr['cnt']
+            ];
+        }
+    }
+
+    // List all closed account records
+    $records = [];
+    $now = time();
+    $listRes = $conn->query("SELECT id, email, display_name, reason, reason_other, closed_at, reactivate_until, status, reactivated_at
+                             FROM closed_accounts
+                             ORDER BY closed_at DESC
+                             LIMIT 500");
+    if ($listRes) {
+        while ($row = $listRes->fetch_assoc()) {
+            $untilTs = !empty($row['reactivate_until']) ? strtotime($row['reactivate_until']) : 0;
+            $daysRemaining = ($row['status'] === 'closed' && $untilTs > $now) ? (int)ceil(($untilTs - $now) / 86400) : 0;
+            $row['id'] = (int)$row['id'];
+            $row['days_remaining'] = $daysRemaining;
+            $row['can_reactivate'] = ($row['status'] === 'closed' && $untilTs >= $now);
+            $records[] = $row;
+        }
+    }
+
+    echo json_encode([
+        'status' => 'success',
+        'data' => [
+            'stats' => $stats,
+            'reasons' => $reasons,
+            'accounts' => $records
+        ]
+    ]);
+    exit();
+}
+
+elseif ($action === 'adminReactivateAccount') {
+    $pwd = $_GET['pwd'] ?? ($input['pwd'] ?? '');
+    if (!verifyAdminAuth($conn, $pwd)) returnError("Unauthorized: Admin authorization failed");
+
+    $recordId = isset($input['id']) ? (int)$input['id'] : 0;
+    $targetEmail = strtolower(trim($input['target_email'] ?? ''));
+
+    if (empty($targetEmail)) {
+        returnError("Target email is required");
+    }
+
+    $cleanEmail = $conn->real_escape_string($targetEmail);
+    $chkSql = $recordId > 0
+        ? "SELECT id, email, display_name, status, reactivate_until FROM closed_accounts WHERE id = $recordId LIMIT 1"
+        : "SELECT id, email, display_name, status, reactivate_until FROM closed_accounts WHERE LOWER(email) = '$cleanEmail' AND status = 'closed' ORDER BY closed_at DESC LIMIT 1";
+    $chkRes = $conn->query($chkSql);
+    if (!$chkRes || $chkRes->num_rows === 0) {
+        returnError("Closed account record not found for: " . $targetEmail);
+    }
+
+    $rec = $chkRes->fetch_assoc();
+    $untilTs = !empty($rec['reactivate_until']) ? strtotime($rec['reactivate_until']) : 0;
+    if ($rec['status'] !== 'closed') {
+        returnError("This account is already " . $rec['status'] . ".");
+    }
+    if ($untilTs > 0 && time() > $untilTs) {
+        $conn->query("UPDATE closed_accounts SET status = 'expired' WHERE id = " . (int)$rec['id']);
+        returnError("60-day reactivation deadline has passed. Account cannot be reactivated.");
+    }
+
+    $nowStr = date('Y-m-d H:i:s');
+    $conn->query("UPDATE user_profiles
+                  SET is_closed = 0,
+                      closed_at = NULL,
+                      reactivate_until = NULL,
+                      close_reason = NULL,
+                      close_reason_other = NULL,
+                      updated_at = NOW()
+                  WHERE LOWER(email) = '$cleanEmail'");
+    $conn->query("UPDATE closed_accounts
+                  SET status = 'reactivated',
+                      reactivated_at = '$nowStr'
+                  WHERE id = " . (int)$rec['id']);
+
+    // Send welcome-back email via Hostinger SMTP
+    $emailSent = false;
+    try {
+        if (file_exists(__DIR__ . '/mailer.php')) {
+            require_once __DIR__ . '/mailer.php';
+            $mailRes = GanaTubeMailer::sendAccountReactivatedEmail($targetEmail, (string)($rec['display_name'] ?? ''));
+            $emailSent = !empty($mailRes['success']);
+        }
+    } catch (Throwable $e) {}
+
+    echo json_encode([
+        'status' => 'success',
+        'message' => 'Account reactivated successfully for ' . $targetEmail,
+        'email_sent' => $emailSent
+    ]);
+    exit();
+}
+
 else {
     returnError("Invalid Action");
 }

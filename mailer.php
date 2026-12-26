@@ -646,7 +646,7 @@ class GanaTubeMailer {
                 Made with <span style="color: #F50919;">&hearts;</span> for music lovers across India and the world.
               </div>
               <div style="font-size: 11px; color: rgba(255, 255, 255, 0.25); margin-top: 14px; letter-spacing: 0.5px;">
-                &copy; ' . date('Y') . ' GanaTube Media. All rights reserved.
+                &copy; ' . date('Y') . ' GanaTube.in. All rights reserved.
               </div>
             </td>
           </tr>
@@ -785,7 +785,7 @@ class GanaTubeMailer {
                 If you did not request this closure, please sign in immediately to reactivate your account or contact <a href="mailto:support@ganatube.in" style="color: rgba(255,255,255,0.75); text-decoration: underline;">support@ganatube.in</a>.
               </div>
               <div style="font-size: 11px; color: rgba(255,255,255,0.28); margin-top: 12px;">
-                &copy; ' . date('Y') . ' GanaTube Media. All rights reserved.
+                &copy; ' . date('Y') . ' GanaTube.in. All rights reserved.
               </div>
             </td>
           </tr>
@@ -851,7 +851,7 @@ class GanaTubeMailer {
           <tr>
             <td style="padding: 20px 24px; text-align: center; border-top: 1px solid rgba(255,255,255,0.06);">
               <div style="font-size: 11px; color: rgba(255,255,255,0.28);">
-                &copy; ' . date('Y') . ' GanaTube Media. All rights reserved.
+                &copy; ' . date('Y') . ' GanaTube.in. All rights reserved.
               </div>
             </td>
           </tr>
