@@ -42,6 +42,33 @@ if ($col_check_pw && $col_check_pw->num_rows == 0) {
     @$conn->query("ALTER TABLE user_profiles ADD COLUMN password_hash VARCHAR(64) DEFAULT NULL, ADD COLUMN security_question VARCHAR(255) DEFAULT NULL, ADD COLUMN security_answer_hash VARCHAR(64) DEFAULT NULL");
 }
 
+// Ensure closed account columns exist on user_profiles
+$col_check_closed = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'is_closed'");
+if ($col_check_closed && $col_check_closed->num_rows == 0) {
+    @$conn->query("ALTER TABLE user_profiles
+        ADD COLUMN is_closed TINYINT(1) DEFAULT 0,
+        ADD COLUMN closed_at DATETIME DEFAULT NULL,
+        ADD COLUMN reactivate_until DATETIME DEFAULT NULL,
+        ADD COLUMN close_reason VARCHAR(255) DEFAULT NULL,
+        ADD COLUMN close_reason_other TEXT DEFAULT NULL");
+}
+
+// Ensure dedicated closed_accounts audit/tracking table exists
+@$conn->query("CREATE TABLE IF NOT EXISTS closed_accounts (
+    id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    email VARCHAR(255) NOT NULL,
+    display_name VARCHAR(255) DEFAULT NULL,
+    reason VARCHAR(255) DEFAULT NULL,
+    reason_other TEXT DEFAULT NULL,
+    closed_at DATETIME NOT NULL,
+    reactivate_until DATETIME NOT NULL,
+    status ENUM('closed', 'reactivated', 'expired') NOT NULL DEFAULT 'closed',
+    reactivated_at DATETIME DEFAULT NULL,
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    INDEX idx_closed_email (email),
+    INDEX idx_closed_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
 if ($action === 'email_register') {
@@ -113,7 +140,7 @@ if ($action === 'email_login') {
     }
 
     $email = $conn->real_escape_string($emailRaw);
-    $res = $conn->query("SELECT email, display_name, photo_url, password_hash, security_question FROM user_profiles WHERE email = '$email' LIMIT 1");
+    $res = $conn->query("SELECT email, display_name, photo_url, password_hash, security_question, is_closed, closed_at, reactivate_until, close_reason FROM user_profiles WHERE email = '$email' LIMIT 1");
     if (!$res || $res->num_rows === 0) {
         http_response_code(401);
         echo json_encode(['status' => 'error', 'message' => 'No account found with this email.']);
@@ -130,6 +157,40 @@ if ($action === 'email_login') {
     if (md5($password) !== $row['password_hash']) {
         http_response_code(401);
         echo json_encode(['status' => 'error', 'message' => 'Incorrect password.']);
+        exit;
+    }
+
+    // Check if account is closed
+    if (!empty($row['is_closed']) && (int)$row['is_closed'] === 1) {
+        $now = time();
+        $untilTs = !empty($row['reactivate_until']) ? strtotime($row['reactivate_until']) : 0;
+        $daysLeft = $untilTs > $now ? (int)ceil(($untilTs - $now) / 86400) : 0;
+        $expired = ($untilTs > 0 && $now > $untilTs);
+
+        if ($expired) {
+            $conn->query("UPDATE closed_accounts SET status = 'expired' WHERE email = '$email' AND status = 'closed'");
+        }
+
+        echo json_encode([
+            'status' => 'account_closed',
+            'code' => 'account_closed',
+            'expired' => $expired,
+            'closed_at' => $row['closed_at'],
+            'reactivate_until' => $row['reactivate_until'],
+            'days_remaining' => $daysLeft,
+            'reason' => $row['close_reason'] ?: '',
+            'message' => $expired
+                ? 'Your account was permanently closed and the 60-day reactivation period has expired.'
+                : 'You closed your account. Do you want to reactivate it?',
+            'user' => [
+                'email' => $row['email'],
+                'displayName' => $row['display_name'] ?: explode('@', $emailRaw)[0],
+                'photoURL' => $row['photo_url'] ?: '',
+                'hasPassword' => true,
+                'hasSecurityQuestion' => !empty($row['security_question']),
+                'passwordHash' => $row['password_hash']
+            ]
+        ]);
         exit;
     }
 
@@ -536,7 +597,7 @@ elseif ($action === 'leaderboard') {
 
     $topSql = "SELECT email, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays, liked_songs
                FROM user_profiles
-               WHERE COALESCE(total_plays, 0) > 0
+               WHERE COALESCE(total_plays, 0) > 0 AND COALESCE(is_closed, 0) = 0
                ORDER BY total_plays DESC, email ASC
                LIMIT $limit";
     $topRes = $conn->query($topSql);
@@ -597,6 +658,150 @@ elseif ($action === 'leaderboard') {
         'my_rank' => $myRank,
         'my_plays' => $myPlays
     ]);
+}
+elseif ($action === 'close_account') {
+    $fbUser = gtRequireAuthUser($conn);
+    $input = json_decode(file_get_contents('php://input'), true) ?: [];
+    $emailRaw = strtolower(trim($fbUser['email']));
+    $email = $conn->real_escape_string($emailRaw);
+    $reason = trim((string)($input['reason'] ?? 'Not specified'));
+    $reasonOther = trim((string)($input['reason_other'] ?? ''));
+
+    $reasonEsc = $conn->real_escape_string(mb_substr($reason, 0, 255));
+    $reasonOtherEsc = $conn->real_escape_string(mb_substr($reasonOther, 0, 1000));
+
+    $closedAt = date('Y-m-d H:i:s');
+    $reactivateUntil = date('Y-m-d H:i:s', strtotime('+60 days'));
+
+    // Ensure profile row exists
+    $chk = $conn->query("SELECT display_name FROM user_profiles WHERE email = '$email' LIMIT 1");
+    $displayName = '';
+    if ($chk && $chk->num_rows > 0) {
+        $row = $chk->fetch_assoc();
+        $displayName = (string)($row['display_name'] ?? '');
+        $conn->query("UPDATE user_profiles
+                      SET is_closed = 1,
+                          closed_at = '$closedAt',
+                          reactivate_until = '$reactivateUntil',
+                          close_reason = '$reasonEsc',
+                          close_reason_other = '$reasonOtherEsc'
+                      WHERE email = '$email'");
+    } else {
+        $displayName = (string)($fbUser['name'] ?? '');
+        $nameEsc = $conn->real_escape_string($displayName);
+        $conn->query("INSERT INTO user_profiles (email, display_name, is_closed, closed_at, reactivate_until, close_reason, close_reason_other, preferred_languages, liked_songs, recent_plays, listening_preferences)
+                      VALUES ('$email', '$nameEsc', 1, '$closedAt', '$reactivateUntil', '$reasonEsc', '$reasonOtherEsc', '[]', '[]', '[]', '{}')");
+    }
+
+    // Save record in dedicated closed_accounts table
+    $nameEsc = $conn->real_escape_string($displayName);
+    $conn->query("INSERT INTO closed_accounts (email, display_name, reason, reason_other, closed_at, reactivate_until, status)
+                  VALUES ('$email', '$nameEsc', '$reasonEsc', '$reasonOtherEsc', '$closedAt', '$reactivateUntil', 'closed')");
+
+    // Send confirmation email via Hostinger SMTP
+    $emailSent = false;
+    try {
+        $mailRes = GanaTubeMailer::sendAccountClosedEmail($emailRaw, $displayName, $reason, $reasonOther, $closedAt, $reactivateUntil);
+        $emailSent = !empty($mailRes['success']);
+    } catch (Throwable $e) {}
+
+    echo json_encode([
+        'status' => 'success',
+        'message' => 'Your account has been closed. You can reactivate it within 60 days by signing back in.',
+        'email' => $emailRaw,
+        'closed_at' => $closedAt,
+        'reactivate_until' => $reactivateUntil,
+        'days_remaining' => 60,
+        'email_sent' => $emailSent
+    ]);
+    exit;
+}
+elseif ($action === 'check_account_status') {
+    $fbUser = gtRequireAuthUser($conn);
+    $email = $conn->real_escape_string(strtolower(trim($fbUser['email'])));
+    $res = $conn->query("SELECT is_closed, closed_at, reactivate_until, close_reason FROM user_profiles WHERE email = '$email' LIMIT 1");
+    if (!$res || $res->num_rows === 0) {
+        echo json_encode(['status' => 'success', 'is_closed' => false]);
+        exit;
+    }
+    $row = $res->fetch_assoc();
+    $isClosed = (!empty($row['is_closed']) && (int)$row['is_closed'] === 1);
+    if (!$isClosed) {
+        echo json_encode(['status' => 'success', 'is_closed' => false]);
+        exit;
+    }
+    $now = time();
+    $untilTs = !empty($row['reactivate_until']) ? strtotime($row['reactivate_until']) : 0;
+    $daysLeft = $untilTs > $now ? (int)ceil(($untilTs - $now) / 86400) : 0;
+    $expired = ($untilTs > 0 && $now > $untilTs);
+
+    if ($expired) {
+        $conn->query("UPDATE closed_accounts SET status = 'expired' WHERE email = '$email' AND status = 'closed'");
+    }
+
+    echo json_encode([
+        'status' => 'success',
+        'is_closed' => true,
+        'expired' => $expired,
+        'closed_at' => $row['closed_at'],
+        'reactivate_until' => $row['reactivate_until'],
+        'days_remaining' => $daysLeft,
+        'reason' => $row['close_reason'] ?: ''
+    ]);
+    exit;
+}
+elseif ($action === 'reactivate_account') {
+    $fbUser = gtRequireAuthUser($conn);
+    $emailRaw = strtolower(trim($fbUser['email']));
+    $email = $conn->real_escape_string($emailRaw);
+
+    $res = $conn->query("SELECT is_closed, reactivate_until FROM user_profiles WHERE email = '$email' LIMIT 1");
+    if (!$res || $res->num_rows === 0) {
+        http_response_code(404);
+        echo json_encode(['status' => 'error', 'message' => 'Account not found.']);
+        exit;
+    }
+    $row = $res->fetch_assoc();
+    $now = time();
+    $untilTs = !empty($row['reactivate_until']) ? strtotime($row['reactivate_until']) : 0;
+
+    if (!empty($row['is_closed']) && (int)$row['is_closed'] === 1 && $untilTs > 0 && $now > $untilTs) {
+        $conn->query("UPDATE closed_accounts SET status = 'expired' WHERE email = '$email' AND status = 'closed'");
+        http_response_code(403);
+        echo json_encode([
+            'status' => 'error',
+            'expired' => true,
+            'message' => 'Your 60-day reactivation period has expired. This account can no longer be reactivated.'
+        ]);
+        exit;
+    }
+
+    $reactivatedAt = date('Y-m-d H:i:s');
+    $nameRes = $conn->query("SELECT display_name FROM user_profiles WHERE email = '$email' LIMIT 1");
+    $displayName = ($nameRes && ($nRow = $nameRes->fetch_assoc())) ? (string)($nRow['display_name'] ?? '') : '';
+
+    $conn->query("UPDATE user_profiles
+                  SET is_closed = 0,
+                      closed_at = NULL,
+                      reactivate_until = NULL,
+                      close_reason = NULL,
+                      close_reason_other = NULL
+                  WHERE email = '$email'");
+    $conn->query("UPDATE closed_accounts
+                  SET status = 'reactivated',
+                      reactivated_at = '$reactivatedAt'
+                  WHERE email = '$email' AND status = 'closed'");
+
+    // Send welcome-back reactivation email via Hostinger SMTP
+    try {
+        GanaTubeMailer::sendAccountReactivatedEmail($emailRaw, $displayName);
+    } catch (Throwable $e) {}
+
+    echo json_encode([
+        'status' => 'success',
+        'message' => 'Welcome back! Your account has been reactivated.'
+    ]);
+    exit;
 }
 else {
     echo json_encode(["status" => "error", "message" => "Invalid action"]);

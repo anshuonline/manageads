@@ -670,5 +670,206 @@ class GanaTubeMailer {
         $html = self::getWelcomeEmailHtml($displayName);
         return self::sendMail($email, $subject, $html, $displayName);
     }
+
+    /**
+     * Build AMOLED Dark Account Closed Confirmation Email HTML
+     */
+    public static function getAccountClosedEmailHtml($name = '', $email = '', $reason = '', $reasonOther = '', $closedAt = '', $reactivateUntil = '') {
+        $displayName = !empty($name) ? htmlspecialchars(trim($name), ENT_QUOTES, 'UTF-8') : 'Music Lover';
+        $safeEmail = htmlspecialchars(trim($email), ENT_QUOTES, 'UTF-8');
+        $safeReason = !empty($reason) ? htmlspecialchars(trim($reason), ENT_QUOTES, 'UTF-8') : 'Not specified';
+        $safeOther = !empty($reasonOther) ? htmlspecialchars(trim($reasonOther), ENT_QUOTES, 'UTF-8') : '';
+        $closedFormatted = !empty($closedAt) ? date('F j, Y', strtotime($closedAt)) : date('F j, Y');
+        $untilFormatted = !empty($reactivateUntil) ? date('F j, Y', strtotime($reactivateUntil)) : date('F j, Y', strtotime('+60 days'));
+
+        $otherRow = '';
+        if (!empty($safeOther)) {
+            $otherRow = '
+              <tr>
+                <td style="padding: 10px 0 0; font-size: 13px; color: rgba(255,255,255,0.55);">Additional notes:</td>
+                <td style="padding: 10px 0 0; font-size: 13px; color: #FFFFFF; text-align: right;">' . $safeOther . '</td>
+              </tr>';
+        }
+
+        return '<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Account Closed — GanaTube</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #000000; font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif; color: #FFFFFF;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #000000; padding: 32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 580px; background-color: #0A0A0F; border: 1px solid rgba(255,255,255,0.08); border-radius: 18px; overflow: hidden;">
+          <!-- Header -->
+          <tr>
+            <td style="padding: 28px 28px 20px; text-align: center; border-bottom: 1px solid rgba(255,255,255,0.06);">
+              <div style="font-size: 24px; font-weight: 800; letter-spacing: -0.5px; color: #FFFFFF;">
+                Gana<span style="color: #F50919;">Tube</span>
+              </div>
+              <div style="font-size: 11px; letter-spacing: 2px; text-transform: uppercase; color: #EF4444; margin-top: 8px; font-weight: 700;">
+                Account Closure Confirmation
+              </div>
+            </td>
+          </tr>
+
+          <!-- Body -->
+          <tr>
+            <td style="padding: 28px;">
+              <h1 style="margin: 0 0 12px; font-size: 22px; font-weight: 700; color: #FFFFFF; line-height: 1.3;">
+                Your account has been closed, ' . $displayName . '
+              </h1>
+              <p style="margin: 0 0 20px; font-size: 14px; color: rgba(255,255,255,0.72); line-height: 1.6;">
+                We have processed your request to close your GanaTube account (<strong style="color: #FFFFFF;">' . $safeEmail . '</strong>). You have been signed out from your session.
+              </p>
+
+              <!-- 60-Day Window Box -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: rgba(245,158,11,0.10); border: 1px solid rgba(245,158,11,0.28); border-radius: 12px; margin-bottom: 20px;">
+                <tr>
+                  <td style="padding: 16px 18px;">
+                    <div style="font-size: 12px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: #F59E0B; margin-bottom: 6px;">
+                      60-Day Reactivation Window
+                    </div>
+                    <div style="font-size: 13px; color: rgba(255,255,255,0.82); line-height: 1.55;">
+                      Changed your mind? Simply sign back in with <strong style="color: #FFFFFF;">' . $safeEmail . '</strong> before <strong style="color: #FFFFFF;">' . $untilFormatted . '</strong> to reactivate your account. After 60 days, your reactivation window will expire permanently.
+                    </div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Summary Box -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #000000; border: 1px solid rgba(255,255,255,0.08); border-radius: 12px; margin-bottom: 24px;">
+                <tr>
+                  <td style="padding: 16px 18px;">
+                    <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                      <tr>
+                        <td style="font-size: 13px; color: rgba(255,255,255,0.55);">Account Email:</td>
+                        <td style="font-size: 13px; color: #FFFFFF; text-align: right; font-weight: 600;">' . $safeEmail . '</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: rgba(255,255,255,0.55);">Closed On:</td>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: #FFFFFF; text-align: right;">' . $closedFormatted . '</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: rgba(255,255,255,0.55);">Reactivate Until:</td>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: #F59E0B; text-align: right; font-weight: 600;">' . $untilFormatted . '</td>
+                      </tr>
+                      <tr>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: rgba(255,255,255,0.55);">Reason:</td>
+                        <td style="padding: 10px 0 0; font-size: 13px; color: #FFFFFF; text-align: right;">' . $safeReason . '</td>
+                      </tr>' . $otherRow . '
+                    </table>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- CTA -->
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
+                <tr>
+                  <td align="center">
+                    <a href="https://ganatube.in" style="display: inline-block; padding: 12px 28px; background-color: #FFFFFF; color: #000000; font-size: 14px; font-weight: 700; text-decoration: none; border-radius: 999px;">
+                      Sign In to Reactivate
+                    </a>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding: 20px 24px; text-align: center; border-top: 1px solid rgba(255,255,255,0.06);">
+              <div style="font-size: 12px; color: rgba(255,255,255,0.45); line-height: 1.6;">
+                If you did not request this closure, please sign in immediately to reactivate your account or contact <a href="mailto:support@ganatube.in" style="color: rgba(255,255,255,0.75); text-decoration: underline;">support@ganatube.in</a>.
+              </div>
+              <div style="font-size: 11px; color: rgba(255,255,255,0.28); margin-top: 12px;">
+                &copy; ' . date('Y') . ' GanaTube Media. All rights reserved.
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>';
+    }
+
+    /**
+     * Send Account Closed Confirmation Email
+     */
+    public static function sendAccountClosedEmail($email, $displayName = '', $reason = '', $reasonOther = '', $closedAt = '', $reactivateUntil = '') {
+        $subject = "Your GanaTube Account Has Been Closed (60 Days to Reactivate)";
+        $html = self::getAccountClosedEmailHtml($displayName, $email, $reason, $reasonOther, $closedAt, $reactivateUntil);
+        return self::sendMail($email, $subject, $html, $displayName);
+    }
+
+    /**
+     * Build AMOLED Dark Account Reactivated Confirmation Email HTML
+     */
+    public static function getAccountReactivatedEmailHtml($name = '', $email = '') {
+        $displayName = !empty($name) ? htmlspecialchars(trim($name), ENT_QUOTES, 'UTF-8') : 'Music Lover';
+        $safeEmail = htmlspecialchars(trim($email), ENT_QUOTES, 'UTF-8');
+
+        return '<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Welcome Back — GanaTube</title>
+</head>
+<body style="margin: 0; padding: 0; background-color: #000000; font-family: -apple-system, BlinkMacSystemFont, \'Segoe UI\', Roboto, Helvetica, Arial, sans-serif; color: #FFFFFF;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color: #000000; padding: 32px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width: 580px; background-color: #0A0A0F; border: 1px solid rgba(255,255,255,0.08); border-radius: 18px; overflow: hidden;">
+          <tr>
+            <td style="padding: 28px 28px 20px; text-align: center; border-bottom: 1px solid rgba(255,255,255,0.06);">
+              <div style="font-size: 24px; font-weight: 800; letter-spacing: -0.5px; color: #FFFFFF;">
+                Gana<span style="color: #F50919;">Tube</span>
+              </div>
+              <div style="font-size: 11px; letter-spacing: 2px; text-transform: uppercase; color: #22C55E; margin-top: 8px; font-weight: 700;">
+                Account Reactivated
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 28px; text-align: center;">
+              <h1 style="margin: 0 0 12px; font-size: 22px; font-weight: 700; color: #FFFFFF;">
+                Welcome back, ' . $displayName . '!
+              </h1>
+              <p style="margin: 0 0 24px; font-size: 14px; color: rgba(255,255,255,0.72); line-height: 1.6;">
+                Your GanaTube account (<strong style="color: #FFFFFF;">' . $safeEmail . '</strong>) has been successfully reactivated. Your playlists, likes, and listening history are ready to enjoy.
+              </p>
+              <a href="https://ganatube.in" style="display: inline-block; padding: 12px 28px; background-color: #F50919; color: #FFFFFF; font-size: 14px; font-weight: 700; text-decoration: none; border-radius: 999px;">
+                Start Listening
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 20px 24px; text-align: center; border-top: 1px solid rgba(255,255,255,0.06);">
+              <div style="font-size: 11px; color: rgba(255,255,255,0.28);">
+                &copy; ' . date('Y') . ' GanaTube Media. All rights reserved.
+              </div>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>';
+    }
+
+    /**
+     * Send Account Reactivated Email
+     */
+    public static function sendAccountReactivatedEmail($email, $displayName = '') {
+        $subject = "Welcome Back to GanaTube! Your Account Is Reactivated";
+        $html = self::getAccountReactivatedEmailHtml($displayName, $email);
+        return self::sendMail($email, $subject, $html, $displayName);
+    }
 }
 ?>
