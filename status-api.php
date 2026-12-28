@@ -164,6 +164,7 @@ function status_ensure_tables(mysqli $conn) {
         song_start_sec INT UNSIGNED NOT NULL DEFAULT 0,
         song_clip_sec TINYINT UNSIGNED NOT NULL DEFAULT 15,
         is_private TINYINT(1) NOT NULL DEFAULT 0,
+        is_official TINYINT(1) NOT NULL DEFAULT 0,
         view_count INT UNSIGNED NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at DATETIME NOT NULL,
@@ -212,6 +213,7 @@ function status_ensure_tables(mysqli $conn) {
     @$conn->query($sql3);
     @$conn->query($sql4);
     // Ensure newer columns exist on upgrades
+    @$conn->query("ALTER TABLE gt_statuses ADD COLUMN is_official TINYINT(1) NOT NULL DEFAULT 0");
     @$conn->query("ALTER TABLE gt_status_views ADD COLUMN viewer_name VARCHAR(100) NULL");
     @$conn->query("ALTER TABLE gt_status_views ADD COLUMN viewer_avatar VARCHAR(500) NULL");
     $ready = true;
@@ -246,7 +248,8 @@ function status_cleanup_expired(mysqli $conn, $force = false) {
     $freedBytes = 0;
     $expiredIds = [];
 
-    $res = @$conn->query("SELECT id, image_file FROM gt_statuses WHERE expires_at <= NOW() OR created_at <= DATE_SUB(NOW(), INTERVAL " . GT_STATUS_TTL_HOURS . " HOUR)");
+    // Official statuses honor custom expires_at (can exceed 24h); user statuses strictly expire after 24h
+    $res = @$conn->query("SELECT id, image_file FROM gt_statuses WHERE expires_at <= NOW() OR (is_official = 0 AND created_at <= DATE_SUB(NOW(), INTERVAL " . GT_STATUS_TTL_HOURS . " HOUR))");
     if ($res) {
         while ($row = $res->fetch_assoc()) {
             $expiredIds[] = (int)$row['id'];
@@ -380,6 +383,7 @@ function status_format_row(array $row, $includePrivateMeta = false) {
             "clipSec" => max(GT_STATUS_MIN_CLIP_SEC, min(GT_STATUS_MAX_CLIP_SEC, (int)($row['song_clip_sec'] ?? 15))),
         ] : null,
         "is_private" => ((int)($row['is_private'] ?? 0)) === 1,
+        "is_official" => ((int)($row['is_official'] ?? 0)) === 1 || ($row['user_uid'] ?? '') === 'ganatube_official',
         "view_count" => (int)($row['view_count'] ?? 0),
         "created_at" => date('c', $createdTs),
         "expires_at" => date('c', $expiresTs),
@@ -528,6 +532,7 @@ if ($action === 'feed' && $_SERVER['REQUEST_METHOD'] === 'GET') {
                         "statuses" => [],
                         "has_unviewed" => true,
                         "has_music" => false,
+                        "is_official" => !empty($item['is_official']),
                         "latest_at" => $item['created_at'],
                         "latest_ts" => strtotime($item['created_at']) ?: 0,
                     ];
@@ -544,8 +549,14 @@ if ($action === 'feed' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             }
         }
         $groups = array_values($groupsByUid);
+        // Official GanaTube status ALWAYS #1, then time-wise oldest first
         usort($groups, function($a, $b) {
-            return $b['latest_ts'] <=> $a['latest_ts'];
+            if (!empty($a['is_official']) !== !empty($b['is_official'])) {
+                return !empty($a['is_official']) ? -1 : 1;
+            }
+            $aFirst = !empty($a['statuses'][0]['created_at']) ? (strtotime($a['statuses'][0]['created_at']) ?: 0) : $a['latest_ts'];
+            $bFirst = !empty($b['statuses'][0]['created_at']) ? (strtotime($b['statuses'][0]['created_at']) ?: 0) : $b['latest_ts'];
+            return $aFirst <=> $bFirst;
         });
         foreach ($groups as &$g) {
             unset($g['latest_ts']);
@@ -631,17 +642,16 @@ if ($action === 'feed' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
     if ($stmt) $stmt->close();
 
-    // Sort: caller's own group first, then unviewed first, then latest created
+    // Sort: caller's own group first, then time-wise oldest first (jisne pehle dala uska pehle)
     $groups = array_values($groupsByUid);
     usort($groups, function($a, $b) use ($viewerUid) {
         if ($viewerUid !== '') {
             if ($a['user_uid'] === $viewerUid && $b['user_uid'] !== $viewerUid) return -1;
             if ($b['user_uid'] === $viewerUid && $a['user_uid'] !== $viewerUid) return 1;
         }
-        if ($a['has_unviewed'] !== $b['has_unviewed']) {
-            return $a['has_unviewed'] ? -1 : 1;
-        }
-        return $b['latest_ts'] <=> $a['latest_ts'];
+        $aFirst = !empty($a['statuses'][0]['created_at']) ? (strtotime($a['statuses'][0]['created_at']) ?: 0) : $a['latest_ts'];
+        $bFirst = !empty($b['statuses'][0]['created_at']) ? (strtotime($b['statuses'][0]['created_at']) ?: 0) : $b['latest_ts'];
+        return $aFirst <=> $bFirst;
     });
     foreach ($groups as &$g) {
         unset($g['latest_ts']);
@@ -980,8 +990,18 @@ if ($action === 'viewers' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     if (!$row) status_respond(404, ["status" => "error", "message" => "Status not found."]);
     if ($row['user_uid'] !== $uid) status_respond(403, ["status" => "error", "message" => "Only the uploader can view status viewers."]);
 
+    $totalViewers = 0;
+    $cStmt = $conn->prepare("SELECT COUNT(*) AS cnt FROM gt_status_views WHERE status_id = ?");
+    if ($cStmt) {
+        $cStmt->bind_param("i", $statusId);
+        $cStmt->execute();
+        $cRow = $cStmt->get_result()->fetch_assoc();
+        $totalViewers = (int)($cRow['cnt'] ?? 0);
+        $cStmt->close();
+    }
+
     $viewers = [];
-    $vStmt = $conn->prepare("SELECT viewer_uid, viewer_name, viewer_avatar, viewed_at FROM gt_status_views WHERE status_id = ? ORDER BY viewed_at DESC LIMIT 200");
+    $vStmt = $conn->prepare("SELECT viewer_uid, viewer_name, viewer_avatar, viewed_at FROM gt_status_views WHERE status_id = ? ORDER BY viewed_at DESC LIMIT 50");
     $vStmt->bind_param("i", $statusId);
     $vStmt->execute();
     $vRes = $vStmt->get_result();
@@ -994,9 +1014,12 @@ if ($action === 'viewers' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         ];
     }
     $vStmt->close();
+    $remaining = max(0, $totalViewers - count($viewers));
     status_respond(200, [
         "status" => "success",
         "view_count" => (int)$row['view_count'],
+        "total_viewers" => $totalViewers,
+        "remaining_viewers" => $remaining,
         "viewers" => $viewers,
     ]);
 }
@@ -1207,6 +1230,141 @@ if ($action === 'admin_delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         "deleted_count" => max(0, (int)$conn->affected_rows),
         "deleted_files" => $deletedFiles,
         "freed_bytes" => $freedBytes,
+    ]);
+}
+
+// ── 10B. ADMIN CREATE OFFICIAL GANATUBE STATUS (Custom duration 1h–720h) ────
+if ($action === 'admin_create_official' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    status_require_admin($conn, $data);
+
+    $mediaType = ($data['media_type'] ?? 'text') === 'image' ? 'image' : 'text';
+    $textContent = status_clean_text($data['text_content'] ?? '', 280);
+    if ($mediaType === 'text' && $textContent === '') {
+        status_respond(400, ["status" => "error", "message" => "Please enter text for the official status."]);
+    }
+
+    $allowedFonts = ['modern', 'classic', 'typewriter', 'strong', 'script', 'pop'];
+    $textFont = in_array($data['text_font'] ?? 'modern', $allowedFonts, true) ? $data['text_font'] : 'modern';
+
+    $allowedAligns = ['left', 'center', 'right'];
+    $textAlign = in_array($data['text_align'] ?? 'center', $allowedAligns, true) ? $data['text_align'] : 'center';
+
+    $allowedStyles = ['plain', 'highlight', 'outline'];
+    $textStyle = in_array($data['text_style'] ?? 'plain', $allowedStyles, true) ? $data['text_style'] : 'plain';
+
+    $allowedColors = ['#FFFFFF', '#0A0A0A', '#F50919', '#FBBF24', '#38BDF8', '#34D399'];
+    $rawColor = strtoupper(trim((string)($data['text_color'] ?? '#FFFFFF')));
+    $textColor = in_array($rawColor, $allowedColors, true) ? $rawColor : '#FFFFFF';
+
+    $allowedBgs = ['amoled', 'slate', 'crimson', 'ocean', 'emerald', 'amber', 'charcoal', 'teal'];
+    $bgPreset = in_array($data['bg_preset'] ?? 'crimson', $allowedBgs, true) ? $data['bg_preset'] : 'crimson';
+
+    // Custom duration in hours (1h .. 720h / 30 days)
+    $durationHours = max(1, min(720, (int)($data['duration_hours'] ?? 24)));
+
+    $savedImageFile = null;
+    $savedImageBytes = 0;
+    if ($mediaType === 'image') {
+        $rawDataUrl = trim((string)($data['image_data'] ?? ''));
+        if ($rawDataUrl === '' || !preg_match('/^data:image\/(webp|jpeg|jpg|png);base64,([A-Za-z0-9+\/=]+)$/i', $rawDataUrl, $m)) {
+            status_respond(400, ["status" => "error", "message" => "Only JPG, PNG, or WebP images are allowed."]);
+        }
+        $binary = base64_decode($m[2], true);
+        if ($binary === false || strlen($binary) === 0) {
+            status_respond(400, ["status" => "error", "message" => "Invalid image encoding."]);
+        }
+        $info = @getimagesizefromstring($binary);
+        $mimeMap = ['image/webp' => 'webp', 'image/jpeg' => 'jpg', 'image/png' => 'png'];
+        $mime = strtolower($info['mime'] ?? '');
+        if (!$info || !isset($mimeMap[$mime])) {
+            status_respond(400, ["status" => "error", "message" => "Uploaded file is not a valid image."]);
+        }
+        $finalExt = $mimeMap[$mime];
+        $finalBytes = $binary;
+        if (strlen($finalBytes) > GT_STATUS_MAX_IMAGE_BYTES) {
+            $recompressed = status_try_gd_compress_under_20kb($binary);
+            if ($recompressed === null) {
+                status_respond(400, ["status" => "error", "message" => "Image must be compressed under 20 KB."]);
+            }
+            $finalBytes = $recompressed['bytes'];
+            $finalExt = $recompressed['ext'];
+        }
+        if (!status_ensure_upload_dir()) {
+            status_respond(500, ["status" => "error", "message" => "Could not prepare upload folder."]);
+        }
+        $savedImageFile = 'st_' . bin2hex(random_bytes(10)) . '.' . $finalExt;
+        $savedImageBytes = strlen($finalBytes);
+        if (@file_put_contents(GT_STATUS_UPLOAD_DIR . $savedImageFile, $finalBytes, LOCK_EX) === false) {
+            status_respond(500, ["status" => "error", "message" => "Failed to store status image."]);
+        }
+    }
+
+    $songVideoId = null;
+    $songTitle = null;
+    $songArtist = null;
+    $songThumb = null;
+    $songDuration = 0;
+    $songStartSec = 0;
+    $songClipSec = 15;
+    if (is_array($data['song'] ?? null) && !empty($data['song']['videoId'])) {
+        $vid = preg_replace('/[^a-zA-Z0-9_-]/', '', (string)$data['song']['videoId']);
+        if ($vid !== '' && strlen($vid) <= 32) {
+            $songVideoId = $vid;
+            $songTitle = status_clean_text($data['song']['title'] ?? '', 200);
+            $songArtist = status_clean_text($data['song']['artist'] ?? '', 160);
+            $thumb = status_clean_text($data['song']['thumbnail'] ?? '', 500);
+            $songThumb = preg_match('/^https?:\/\//i', $thumb) ? $thumb : '';
+            $songDuration = max(0, min(36000, (int)($data['song']['duration'] ?? 0)));
+            $songClipSec = max(GT_STATUS_MIN_CLIP_SEC, min(GT_STATUS_MAX_CLIP_SEC, (int)($data['song']['clipSec'] ?? 15)));
+            $maxStart = $songDuration > $songClipSec ? ($songDuration - $songClipSec) : 0;
+            $songStartSec = max(0, min($maxStart > 0 ? $maxStart : 3600, (int)($data['song']['startSec'] ?? 0)));
+        }
+    }
+
+    $officialUid = 'ganatube_official';
+    $officialName = status_clean_text($data['user_name'] ?? 'GanaTube', 100) ?: 'GanaTube';
+    $officialAvatar = status_clean_text($data['user_avatar'] ?? 'https://ganatube.in/ganatube-logo.webp', 500);
+    if (!preg_match('/^https?:\/\//i', $officialAvatar)) $officialAvatar = 'https://ganatube.in/ganatube-logo.webp';
+    $officialEmail = 'official@ganatube.in';
+    $textVal = $textContent !== '' ? $textContent : null;
+    $isPrivate = !empty($data['is_private']) ? 1 : 0;
+    $isOfficial = 1;
+
+    $stmt = $conn->prepare(
+        "INSERT INTO gt_statuses (
+            user_uid, user_name, user_avatar, user_email,
+            media_type, text_content, text_font, text_color, text_align, text_style, bg_preset,
+            image_file, image_bytes,
+            song_video_id, song_title, song_artist, song_thumbnail, song_duration, song_start_sec, song_clip_sec,
+            is_private, is_official, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, DATE_ADD(NOW(), INTERVAL ? HOUR))"
+    );
+    if (!$stmt) {
+        if ($savedImageFile) status_delete_image_file($savedImageFile);
+        status_respond(500, ["status" => "error", "message" => "Database error while creating official status."]);
+    }
+    $stmt->bind_param(
+        "ssssssssssssissssiiiiii",
+        $officialUid, $officialName, $officialAvatar, $officialEmail,
+        $mediaType, $textVal, $textFont, $textColor, $textAlign, $textStyle, $bgPreset,
+        $savedImageFile, $savedImageBytes,
+        $songVideoId, $songTitle, $songArtist, $songThumb, $songDuration, $songStartSec, $songClipSec,
+        $isPrivate, $isOfficial, $durationHours
+    );
+    if (!$stmt->execute()) {
+        $stmt->close();
+        if ($savedImageFile) status_delete_image_file($savedImageFile);
+        status_respond(500, ["status" => "error", "message" => "Could not publish official status."]);
+    }
+    $newId = (int)$stmt->insert_id;
+    $stmt->close();
+
+    status_invalidate_feed_cache();
+    $rowRes = $conn->query("SELECT * FROM gt_statuses WHERE id = $newId LIMIT 1");
+    $created = $rowRes ? $rowRes->fetch_assoc() : null;
+    status_respond(201, [
+        "status" => "success",
+        "item" => $created ? status_format_row($created, true) : null,
     ]);
 }
 
