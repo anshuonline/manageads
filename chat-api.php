@@ -65,6 +65,118 @@ function chat_get_mod_profile(mysqli $conn) {
     return $out;
 }
 
+function chat_normalize_bg_image($raw) {
+    $val = trim((string)($raw ?? ''));
+    if ($val === '') return [true, null, null];
+    if (strlen($val) > 500) return [false, null, "Background image URL is too long."];
+    if (preg_match('/^\/(?:api\/chat\/)?uploads\/[a-zA-Z0-9._-]+$/', $val) === 1 || preg_match('/^https?:\/\/[^\s"\'<>()\\\\]+$/i', $val) === 1) {
+        return [true, $val, null];
+    }
+    return [false, null, "Invalid background image URL. Use an http(s) URL or upload an image."];
+}
+
+function chat_normalize_opacity($raw, $fallback = 35) {
+    if ($raw === null || $raw === '') return $fallback;
+    if (!is_numeric($raw)) return $fallback;
+    return max(0, min(100, intval(round(floatval($raw)))));
+}
+
+function chat_normalize_hex_color($raw) {
+    $val = trim((string)($raw ?? ''));
+    if ($val === '') return [true, null, null];
+    if (!preg_match('/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/', $val, $m)) {
+        return [false, null, "Color must be a valid hex value like #000000 or #F50919."];
+    }
+    $hex = strtolower($m[1]);
+    if (strlen($hex) === 3) {
+        $hex = $hex[0] . $hex[0] . $hex[1] . $hex[1] . $hex[2] . $hex[2];
+    }
+    return [true, '#' . $hex, null];
+}
+
+function chat_theme_cache_path() {
+    return rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_chat_theme_' . md5(__DIR__) . '.json';
+}
+
+function chat_write_theme_cache(array $theme) {
+    $payload = json_encode(["ts" => time(), "theme" => $theme]);
+    if ($payload !== false) {
+        @file_put_contents(chat_theme_cache_path(), $payload, LOCK_EX);
+    }
+}
+
+function chat_get_theme(mysqli $conn) {
+    $cachePath = chat_theme_cache_path();
+    $cachedRaw = @file_get_contents($cachePath);
+    if ($cachedRaw !== false) {
+        $cached = @json_decode($cachedRaw, true);
+        if (is_array($cached) && !empty($cached['ts']) && (time() - intval($cached['ts'])) < 60 && is_array($cached['theme'] ?? null)) {
+            return $cached['theme'];
+        }
+    }
+    $out = [
+        "bg_image" => null,
+        "bg_opacity" => 35,
+        "bg_color" => null,
+        "me_bubble_color" => null,
+        "others_bubble_color" => null,
+        "light_bg_opacity" => 25,
+        "light_bg_color" => null,
+        "light_me_bubble_color" => null,
+        "light_others_bubble_color" => null,
+    ];
+    $res = @$conn->query("SELECT setting_key, setting_value FROM gt_chat_settings WHERE setting_key IN ('chat_bg_image', 'chat_bg_opacity', 'chat_bg_color', 'chat_me_bubble_color', 'chat_others_bubble_color', 'chat_light_bg_opacity', 'chat_light_bg_color', 'chat_light_me_bubble_color', 'chat_light_others_bubble_color')");
+    if ($res) {
+        while ($row = $res->fetch_assoc()) {
+            $k = $row['setting_key'];
+            $v = $row['setting_value'];
+            if ($k === 'chat_bg_image' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_bg_image($v);
+                if ($ok) $out['bg_image'] = $clean;
+            } elseif ($k === 'chat_bg_opacity' && $v !== null && $v !== '') {
+                $out['bg_opacity'] = chat_normalize_opacity($v, 35);
+            } elseif ($k === 'chat_bg_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['bg_color'] = $clean;
+            } elseif ($k === 'chat_me_bubble_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['me_bubble_color'] = $clean;
+            } elseif ($k === 'chat_others_bubble_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['others_bubble_color'] = $clean;
+            } elseif ($k === 'chat_light_bg_opacity' && $v !== null && $v !== '') {
+                $out['light_bg_opacity'] = chat_normalize_opacity($v, 25);
+            } elseif ($k === 'chat_light_bg_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['light_bg_color'] = $clean;
+            } elseif ($k === 'chat_light_me_bubble_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['light_me_bubble_color'] = $clean;
+            } elseif ($k === 'chat_light_others_bubble_color' && !empty($v)) {
+                [$ok, $clean] = chat_normalize_hex_color($v);
+                if ($ok) $out['light_others_bubble_color'] = $clean;
+            }
+        }
+        chat_write_theme_cache($out);
+    }
+    return $out;
+}
+
+function chat_upsert_setting(mysqli $conn, $key, $value) {
+    $stmt = @$conn->prepare("INSERT INTO gt_chat_settings (setting_key, setting_value) VALUES (?, ?)
+                             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)");
+    if (!$stmt) {
+        @$conn->query("CREATE TABLE IF NOT EXISTS gt_chat_settings (setting_key VARCHAR(64) PRIMARY KEY, setting_value TEXT NULL)");
+        $stmt = @$conn->prepare("INSERT INTO gt_chat_settings (setting_key, setting_value) VALUES (?, ?)
+                                 ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)");
+    }
+    if ($stmt) {
+        $stmt->bind_param("ss", $key, $value);
+        $stmt->execute();
+        $stmt->close();
+    }
+}
+
 function chat_require_admin(mysqli $conn, array $data) {
     $pwd = trim((string)($_GET['pwd'] ?? ($data['pwd'] ?? '')));
     if ($pwd === '') respond(401, ["status" => "error", "message" => "Admin password required."]);
@@ -470,6 +582,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         "messages" => $messages,
         "deleted_ids" => [],
         "mod_profile" => chat_get_mod_profile($conn),
+        "chat_theme" => chat_get_theme($conn),
         "bad_words_override" => chat_get_keyword_overrides($conn),
         "my_mute" => $myMute,
     ]);
@@ -608,6 +721,7 @@ if ($action === 'admin_overview' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     respond(200, [
         "status" => "success",
         "mod_profile" => chat_get_mod_profile($conn),
+        "chat_theme" => chat_get_theme($conn),
         "bad_words_override" => chat_get_keyword_overrides($conn),
         "messages" => $messages,
         "mutes" => $mutes,
@@ -622,14 +736,138 @@ if ($action === 'admin_mod_profile' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($name === '') $name = 'GTMod';
     $avatar = clean_text($data['avatar'] ?? '', 500);
     $avatarVal = $avatar !== '' ? $avatar : null;
-    $stmt = @$conn->prepare("INSERT INTO gt_chat_settings (setting_key, setting_value) VALUES ('mod_name', ?), ('mod_avatar', ?)
-                             ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)");
-    if ($stmt) {
-        $stmt->bind_param("ss", $name, $avatarVal);
-        $stmt->execute();
-        $stmt->close();
-    }
+    chat_upsert_setting($conn, 'mod_name', $name);
+    chat_upsert_setting($conn, 'mod_avatar', $avatarVal);
     respond(200, ["status" => "success", "mod_profile" => ["name" => $name, "avatar" => $avatarVal]]);
+}
+
+if ($action === 'admin_theme' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    chat_require_admin($conn, $data);
+    $reset = !empty($data['reset']);
+    if ($reset) {
+        $nextTheme = [
+            "bg_image" => null,
+            "bg_opacity" => 35,
+            "bg_color" => null,
+            "me_bubble_color" => null,
+            "others_bubble_color" => null,
+            "light_bg_opacity" => 25,
+            "light_bg_color" => null,
+            "light_me_bubble_color" => null,
+            "light_others_bubble_color" => null,
+        ];
+    } else {
+        [$imgOk, $bgImage, $imgErr] = chat_normalize_bg_image($data['bg_image'] ?? ($data['bgImage'] ?? ''));
+        if (!$imgOk) respond(400, ["status" => "error", "message" => $imgErr]);
+        [$bgOk, $bgColor, $bgErr] = chat_normalize_hex_color($data['bg_color'] ?? ($data['bgColor'] ?? ''));
+        if (!$bgOk) respond(400, ["status" => "error", "message" => $bgErr]);
+        [$meOk, $meColor, $meErr] = chat_normalize_hex_color($data['me_bubble_color'] ?? ($data['myBubbleColor'] ?? ''));
+        if (!$meOk) respond(400, ["status" => "error", "message" => $meErr]);
+        [$othOk, $othColor, $othErr] = chat_normalize_hex_color($data['others_bubble_color'] ?? ($data['otherBubbleColor'] ?? ''));
+        if (!$othOk) respond(400, ["status" => "error", "message" => $othErr]);
+        [$lBgOk, $lBgColor, $lBgErr] = chat_normalize_hex_color($data['light_bg_color'] ?? ($data['lightBgColor'] ?? ''));
+        if (!$lBgOk) respond(400, ["status" => "error", "message" => $lBgErr]);
+        [$lMeOk, $lMeColor, $lMeErr] = chat_normalize_hex_color($data['light_me_bubble_color'] ?? ($data['lightMyBubbleColor'] ?? ''));
+        if (!$lMeOk) respond(400, ["status" => "error", "message" => $lMeErr]);
+        [$lOthOk, $lOthColor, $lOthErr] = chat_normalize_hex_color($data['light_others_bubble_color'] ?? ($data['lightOtherBubbleColor'] ?? ''));
+        if (!$lOthOk) respond(400, ["status" => "error", "message" => $lOthErr]);
+        $nextTheme = [
+            "bg_image" => $bgImage,
+            "bg_opacity" => chat_normalize_opacity($data['bg_opacity'] ?? ($data['bgOpacity'] ?? 35), 35),
+            "bg_color" => $bgColor,
+            "me_bubble_color" => $meColor,
+            "others_bubble_color" => $othColor,
+            "light_bg_opacity" => chat_normalize_opacity($data['light_bg_opacity'] ?? ($data['lightBgOpacity'] ?? 25), 25),
+            "light_bg_color" => $lBgColor,
+            "light_me_bubble_color" => $lMeColor,
+            "light_others_bubble_color" => $lOthColor,
+        ];
+    }
+    chat_upsert_setting($conn, 'chat_bg_image', $nextTheme['bg_image']);
+    chat_upsert_setting($conn, 'chat_bg_opacity', strval($nextTheme['bg_opacity']));
+    chat_upsert_setting($conn, 'chat_bg_color', $nextTheme['bg_color']);
+    chat_upsert_setting($conn, 'chat_me_bubble_color', $nextTheme['me_bubble_color']);
+    chat_upsert_setting($conn, 'chat_others_bubble_color', $nextTheme['others_bubble_color']);
+    chat_upsert_setting($conn, 'chat_light_bg_opacity', strval($nextTheme['light_bg_opacity']));
+    chat_upsert_setting($conn, 'chat_light_bg_color', $nextTheme['light_bg_color']);
+    chat_upsert_setting($conn, 'chat_light_me_bubble_color', $nextTheme['light_me_bubble_color']);
+    chat_upsert_setting($conn, 'chat_light_others_bubble_color', $nextTheme['light_others_bubble_color']);
+    chat_write_theme_cache($nextTheme);
+    respond(200, ["status" => "success", "chat_theme" => $nextTheme]);
+}
+
+if ($action === 'admin_upload_bg' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    chat_require_admin($conn, $data);
+    $rawDataUrl = trim((string)($data['image_data'] ?? ''));
+    if (!preg_match('/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+\/=]+)$/i', $rawDataUrl, $m)) {
+        respond(400, ["status" => "error", "message" => "Invalid image format. Allowed: PNG, JPG, WebP, GIF."]);
+    }
+    $binary = base64_decode($m[2], true);
+    if ($binary === false || strlen($binary) === 0 || strlen($binary) > 3 * 1024 * 1024) {
+        respond(400, ["status" => "error", "message" => "Image must be smaller than 3 MB."]);
+    }
+    $info = @getimagesizefromstring($binary);
+    if (!$info || empty($info['mime'])) {
+        respond(400, ["status" => "error", "message" => "Uploaded file is not a valid image."]);
+    }
+    $mime = strtolower($info['mime']);
+    $extMap = [
+        'image/png' => 'png',
+        'image/jpeg' => 'jpg',
+        'image/webp' => 'webp',
+        'image/gif' => 'gif',
+    ];
+    if (!isset($extMap[$mime])) {
+        respond(400, ["status" => "error", "message" => "Unsupported image type."]);
+    }
+
+    $uploadDir = __DIR__ . '/uploads/';
+    if (!is_dir($uploadDir) && !@mkdir($uploadDir, 0755, true)) {
+        respond(500, ["status" => "error", "message" => "Could not create uploads directory."]);
+    }
+
+    $savedFile = null;
+    if ($mime !== 'image/gif' && function_exists('imagecreatefromstring') && function_exists('imagewebp')) {
+        $img = @imagecreatefromstring($binary);
+        if ($img) {
+            $w = imagesx($img);
+            $h = imagesy($img);
+            $maxW = 1600;
+            if ($w > $maxW) {
+                $nw = $maxW;
+                $nh = max(1, intval(round($h * ($maxW / $w))));
+                $resized = imagecreatetruecolor($nw, $nh);
+                imagealphablending($resized, false);
+                imagesavealpha($resized, true);
+                $trans = imagecolorallocatealpha($resized, 255, 255, 255, 127);
+                imagefilledrectangle($resized, 0, 0, $nw, $nh, $trans);
+                imagecopyresampled($resized, $img, 0, 0, 0, 0, $nw, $nh, $w, $h);
+                imagedestroy($img);
+                $img = $resized;
+            } else {
+                imagealphablending($img, false);
+                imagesavealpha($img, true);
+            }
+            $candidate = 'chat_bg_' . bin2hex(random_bytes(8)) . '.webp';
+            if (@imagewebp($img, $uploadDir . $candidate, 82)) {
+                $savedFile = $candidate;
+            }
+            imagedestroy($img);
+        }
+    }
+
+    if (!$savedFile) {
+        $savedFile = 'chat_bg_' . bin2hex(random_bytes(8)) . '.' . $extMap[$mime];
+        if (@file_put_contents($uploadDir . $savedFile, $binary) === false) {
+            respond(500, ["status" => "error", "message" => "Failed to save uploaded background image."]);
+        }
+    }
+
+    $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    $protocol = $isHttps ? 'https://' : 'http://';
+    $host = $_SERVER['HTTP_HOST'] ?? 'manageads.ganatube.in';
+    respond(200, ["status" => "success", "url" => $protocol . $host . '/uploads/' . $savedFile]);
 }
 
 if ($action === 'admin_delete_messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
