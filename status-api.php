@@ -166,6 +166,7 @@ function status_ensure_tables(mysqli $conn) {
         is_private TINYINT(1) NOT NULL DEFAULT 0,
         is_official TINYINT(1) NOT NULL DEFAULT 0,
         view_count INT UNSIGNED NOT NULL DEFAULT 0,
+        like_count INT UNSIGNED NOT NULL DEFAULT 0,
         created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         expires_at DATETIME NOT NULL,
         INDEX idx_expires (expires_at),
@@ -208,12 +209,25 @@ function status_ensure_tables(mysqli $conn) {
         INDEX idx_total_created (total_created)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
 
+    $sql5 = "CREATE TABLE IF NOT EXISTS gt_status_likes (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        status_id INT NOT NULL,
+        user_uid VARCHAR(128) NOT NULL,
+        user_name VARCHAR(100) NULL,
+        user_avatar VARCHAR(500) NULL,
+        created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE KEY uniq_status_like (status_id, user_uid),
+        INDEX idx_status (status_id)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci";
+
     @$conn->query($sql1);
     @$conn->query($sql2);
     @$conn->query($sql3);
     @$conn->query($sql4);
+    @$conn->query($sql5);
     // Ensure newer columns exist on upgrades
     @$conn->query("ALTER TABLE gt_statuses ADD COLUMN is_official TINYINT(1) NOT NULL DEFAULT 0");
+    @$conn->query("ALTER TABLE gt_statuses ADD COLUMN like_count INT UNSIGNED NOT NULL DEFAULT 0");
     @$conn->query("ALTER TABLE gt_status_views ADD COLUMN viewer_name VARCHAR(100) NULL");
     @$conn->query("ALTER TABLE gt_status_views ADD COLUMN viewer_avatar VARCHAR(500) NULL");
     $ready = true;
@@ -266,6 +280,7 @@ function status_cleanup_expired(mysqli $conn, $force = false) {
     if (!empty($expiredIds)) {
         $in = implode(',', $expiredIds);
         @$conn->query("DELETE FROM gt_status_views WHERE status_id IN ($in)");
+        @$conn->query("DELETE FROM gt_status_likes WHERE status_id IN ($in)");
         @$conn->query("DELETE FROM gt_statuses WHERE id IN ($in)");
         $deletedRows = max(0, (int)$conn->affected_rows);
         status_invalidate_feed_cache();
@@ -385,6 +400,7 @@ function status_format_row(array $row, $includePrivateMeta = false) {
         "is_private" => ((int)($row['is_private'] ?? 0)) === 1,
         "is_official" => ((int)($row['is_official'] ?? 0)) === 1 || ($row['user_uid'] ?? '') === 'ganatube_official',
         "view_count" => (int)($row['view_count'] ?? 0),
+        "like_count" => (int)($row['like_count'] ?? 0),
         "created_at" => date('c', $createdTs),
         "expires_at" => date('c', $expiresTs),
         "remaining_seconds" => max(0, $expiresTs - $now),
@@ -521,6 +537,7 @@ if ($action === 'feed' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             while ($row = $res->fetch_assoc()) {
                 $item = status_format_row($row, false);
                 $item['view_count'] = null; // Strictly hidden in public feed
+                $item['like_count'] = null;
                 $item['viewed'] = false;
                 $totalActive++;
                 $uid = $item['user_uid'];
@@ -698,10 +715,23 @@ if ($action === 'my_meta' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $vStmt->close();
     }
 
+    $likedIds = [];
+    $lStmt = @$conn->prepare("SELECT status_id FROM gt_status_likes WHERE user_uid = ?");
+    if ($lStmt) {
+        $lStmt->bind_param("s", $viewerUid);
+        $lStmt->execute();
+        $lRes = $lStmt->get_result();
+        while ($lr = $lRes->fetch_assoc()) {
+            $likedIds[] = (int)$lr['status_id'];
+        }
+        $lStmt->close();
+    }
+
     status_respond(200, [
         "status" => "success",
         "my_statuses" => $myStatuses,
         "viewed_ids" => $viewedIds,
+        "liked_ids" => $likedIds,
     ]);
 }
 
@@ -982,13 +1012,31 @@ if ($action === 'viewers' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     if ($statusId <= 0 || $uid === '') {
         status_respond(400, ["status" => "error", "message" => "Status ID and user identity required."]);
     }
-    $stmt = $conn->prepare("SELECT user_uid, view_count FROM gt_statuses WHERE id = ? LIMIT 1");
+    $stmt = $conn->prepare("SELECT user_uid, view_count, like_count FROM gt_statuses WHERE id = ? LIMIT 1");
     $stmt->bind_param("i", $statusId);
     $stmt->execute();
     $row = $stmt->get_result()->fetch_assoc();
     $stmt->close();
     if (!$row) status_respond(404, ["status" => "error", "message" => "Status not found."]);
     if ($row['user_uid'] !== $uid) status_respond(403, ["status" => "error", "message" => "Only the uploader can view status viewers."]);
+
+    $likedMap = [];
+    $lStmt = @$conn->prepare("SELECT user_uid, user_name, user_avatar, created_at FROM gt_status_likes WHERE status_id = ? ORDER BY created_at DESC LIMIT 50");
+    if ($lStmt) {
+        $lStmt->bind_param("i", $statusId);
+        $lStmt->execute();
+        $lRes = $lStmt->get_result();
+        while ($lr = $lRes->fetch_assoc()) {
+            $likedMap[$lr['user_uid']] = [
+                "viewer_uid" => $lr['user_uid'],
+                "viewer_name" => $lr['user_name'] ?: 'User',
+                "viewer_avatar" => $lr['user_avatar'] ?: null,
+                "viewed_at" => date('c', strtotime($lr['created_at']) ?: time()),
+                "liked" => true,
+            ];
+        }
+        $lStmt->close();
+    }
 
     $totalViewers = 0;
     $cStmt = $conn->prepare("SELECT COUNT(*) AS cnt FROM gt_status_views WHERE status_id = ?");
@@ -1001,26 +1049,104 @@ if ($action === 'viewers' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
 
     $viewers = [];
+    $seenUids = [];
     $vStmt = $conn->prepare("SELECT viewer_uid, viewer_name, viewer_avatar, viewed_at FROM gt_status_views WHERE status_id = ? ORDER BY viewed_at DESC LIMIT 50");
     $vStmt->bind_param("i", $statusId);
     $vStmt->execute();
     $vRes = $vStmt->get_result();
     while ($vr = $vRes->fetch_assoc()) {
+        $vuid = $vr['viewer_uid'];
+        $seenUids[$vuid] = true;
         $viewers[] = [
-            "viewer_uid" => $vr['viewer_uid'],
+            "viewer_uid" => $vuid,
             "viewer_name" => $vr['viewer_name'] ?: 'User',
             "viewer_avatar" => $vr['viewer_avatar'] ?: null,
             "viewed_at" => date('c', strtotime($vr['viewed_at']) ?: time()),
+            "liked" => isset($likedMap[$vuid]),
         ];
     }
     $vStmt->close();
+    // Include any likers not already in the top 50 viewers list (capped at 50 total displayed)
+    foreach ($likedMap as $luid => $lEntry) {
+        if (!isset($seenUids[$luid]) && count($viewers) < 50) {
+            array_unshift($viewers, $lEntry);
+        }
+    }
     $remaining = max(0, $totalViewers - count($viewers));
     status_respond(200, [
         "status" => "success",
         "view_count" => (int)$row['view_count'],
+        "like_count" => (int)($row['like_count'] ?? count($likedMap)),
         "total_viewers" => $totalViewers,
         "remaining_viewers" => $remaining,
         "viewers" => $viewers,
+    ]);
+}
+
+// ── 4C. HEART / LIKE STATUS (toggle for logged-in users; auto-deletes with status) ──
+if ($action === 'like' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $statusId = (int)($data['id'] ?? 0);
+    if ($statusId <= 0) {
+        status_respond(400, ["status" => "error", "message" => "Status ID required."]);
+    }
+    $actor = status_resolve_actor($conn, $data);
+    $uid = $actor['verified'] ? $actor['uid'] : status_clean_text($data['user_uid'] ?? '', 128);
+    if ($uid === '') {
+        status_respond(401, ["status" => "error", "message" => "Please sign in to like a status."]);
+    }
+    $isGuest = strpos($uid, 'guest_') === 0;
+    $userName = $isGuest ? 'Guest' : status_clean_text($data['user_name'] ?? ($actor['name'] ?: 'User'), 100);
+    if ($userName === '') $userName = $isGuest ? 'Guest' : 'User';
+    $rawAvatar = $isGuest ? '' : status_clean_text($data['user_avatar'] ?? $actor['avatar'], 500);
+    $avatarVal = ($rawAvatar !== '' && preg_match('/^https?:\/\//i', $rawAvatar)) ? $rawAvatar : null;
+
+    // Ensure status still exists (not expired/deleted)
+    $chk = $conn->prepare("SELECT id FROM gt_statuses WHERE id = ? AND expires_at > NOW() LIMIT 1");
+    $chk->bind_param("i", $statusId);
+    $chk->execute();
+    $exists = $chk->get_result()->num_rows > 0;
+    $chk->close();
+    if (!$exists) {
+        status_respond(404, ["status" => "error", "message" => "Status no longer exists."]);
+    }
+
+    // Check if already liked
+    $existingStmt = $conn->prepare("SELECT id FROM gt_status_likes WHERE status_id = ? AND user_uid = ? LIMIT 1");
+    $existingStmt->bind_param("is", $statusId, $uid);
+    $existingStmt->execute();
+    $alreadyLiked = $existingStmt->get_result()->num_rows > 0;
+    $existingStmt->close();
+
+    $explicitLike = isset($data['liked']) ? (bool)$data['liked'] : !$alreadyLiked;
+
+    if ($explicitLike && !$alreadyLiked) {
+        $ins = $conn->prepare("INSERT IGNORE INTO gt_status_likes (status_id, user_uid, user_name, user_avatar) VALUES (?, ?, ?, ?)");
+        if ($ins) {
+            $ins->bind_param("isss", $statusId, $uid, $userName, $avatarVal);
+            $ins->execute();
+            $ins->close();
+        }
+        @$conn->query("UPDATE gt_statuses SET like_count = like_count + 1 WHERE id = $statusId");
+        $likedNow = true;
+    } elseif (!$explicitLike && $alreadyLiked) {
+        $del = $conn->prepare("DELETE FROM gt_status_likes WHERE status_id = ? AND user_uid = ?");
+        if ($del) {
+            $del->bind_param("is", $statusId, $uid);
+            $del->execute();
+            $del->close();
+        }
+        @$conn->query("UPDATE gt_statuses SET like_count = GREATEST(0, like_count - 1) WHERE id = $statusId");
+        $likedNow = false;
+    } else {
+        $likedNow = $alreadyLiked;
+    }
+
+    $cntRes = @$conn->query("SELECT like_count FROM gt_statuses WHERE id = $statusId LIMIT 1");
+    $cntRow = $cntRes ? $cntRes->fetch_assoc() : null;
+    status_respond(200, [
+        "status" => "success",
+        "liked" => $likedNow,
+        "like_count" => (int)($cntRow['like_count'] ?? 0),
     ]);
 }
 
@@ -1043,6 +1169,7 @@ if ($action === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $freed = !empty($row['image_file']) ? status_delete_image_file($row['image_file']) : 0;
     @$conn->query("DELETE FROM gt_status_views WHERE status_id = $statusId");
+    @$conn->query("DELETE FROM gt_status_likes WHERE status_id = $statusId");
     @$conn->query("DELETE FROM gt_statuses WHERE id = $statusId");
     status_invalidate_feed_cache();
     status_respond(200, ["status" => "success", "freed_bytes" => $freed]);
@@ -1265,6 +1392,7 @@ if ($action === 'admin_delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         }
     }
     @$conn->query("DELETE FROM gt_status_views WHERE status_id IN ($in)");
+    @$conn->query("DELETE FROM gt_status_likes WHERE status_id IN ($in)");
     @$conn->query("DELETE FROM gt_statuses WHERE id IN ($in)");
     status_invalidate_feed_cache();
     status_respond(200, [
