@@ -903,17 +903,20 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     ]);
 }
 
-// ── 4. RECORD VIEW ──────────────────────────────────────────────────────────
+// ── 4. RECORD VIEW (Counts guests & every repeat watch; ignores owner self-view) ──
 if ($action === 'view' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $statusId = (int)($data['id'] ?? 0);
-    $viewerUid = status_clean_text($data['viewer_uid'] ?? '', 128);
-    $viewerName = status_clean_text($data['viewer_name'] ?? 'User', 100);
-    if ($viewerName === '') $viewerName = 'User';
-    $viewerAvatar = status_clean_text($data['viewer_avatar'] ?? '', 500);
-    if ($viewerAvatar !== '' && !preg_match('/^https?:\/\//i', $viewerAvatar)) $viewerAvatar = '';
-    if ($statusId <= 0 || $viewerUid === '') {
+    if ($statusId <= 0) {
         status_respond(200, ["status" => "success"]);
     }
+    $rawUid = status_clean_text($data['viewer_uid'] ?? '', 128);
+    $isGuest = !empty($data['is_guest']) || $rawUid === '' || strpos($rawUid, 'guest_') === 0;
+    $viewerUid = $rawUid !== '' ? $rawUid : 'guest';
+    $viewerName = $isGuest ? 'Guest' : status_clean_text($data['viewer_name'] ?? 'User', 100);
+    if ($viewerName === '') $viewerName = $isGuest ? 'Guest' : 'User';
+    $viewerAvatar = $isGuest ? '' : status_clean_text($data['viewer_avatar'] ?? '', 500);
+    if ($viewerAvatar !== '' && !preg_match('/^https?:\/\//i', $viewerAvatar)) $viewerAvatar = '';
+
     // Check owner so owner's own views don't inflate view_count
     $ownerUid = '';
     $oStmt = @$conn->prepare("SELECT user_uid FROM gt_statuses WHERE id = ? LIMIT 1");
@@ -925,32 +928,39 @@ if ($action === 'view' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         if (!$oRow) status_respond(200, ["status" => "success"]);
         $ownerUid = (string)$oRow['user_uid'];
     }
-    if ($ownerUid !== '' && $ownerUid === $viewerUid) {
+    if (!$isGuest && $ownerUid !== '' && $ownerUid === $viewerUid) {
         status_respond(200, ["status" => "success"]);
     }
 
+    // ALWAYS increment view count (repeat views & guest views both count!)
+    @$conn->query("UPDATE gt_statuses SET view_count = view_count + 1 WHERE id = $statusId");
+    @$conn->query(
+        "INSERT INTO gt_status_analytics_daily (stat_date, total_views) VALUES (CURDATE(), 1)
+         ON DUPLICATE KEY UPDATE total_views = total_views + 1"
+    );
+    if ($ownerUid !== '') {
+        $uvStmt = @$conn->prepare("UPDATE gt_status_analytics_users SET total_views = total_views + 1 WHERE user_uid = ?");
+        if ($uvStmt) {
+            $uvStmt->bind_param("s", $ownerUid);
+            $uvStmt->execute();
+            $uvStmt->close();
+        }
+    }
+
+    // Keep owner's "Viewed by" list clean (upsert latest viewed_at per viewer)
     $vAvVal = $viewerAvatar !== '' ? $viewerAvatar : null;
-    $stmt = @$conn->prepare("INSERT IGNORE INTO gt_status_views (status_id, viewer_uid, viewer_name, viewer_avatar) VALUES (?, ?, ?, ?)");
+    $stmt = @$conn->prepare(
+        "INSERT INTO gt_status_views (status_id, viewer_uid, viewer_name, viewer_avatar, viewed_at)
+         VALUES (?, ?, ?, ?, NOW())
+         ON DUPLICATE KEY UPDATE
+           viewer_name = VALUES(viewer_name),
+           viewer_avatar = COALESCE(VALUES(viewer_avatar), viewer_avatar),
+           viewed_at = NOW()"
+    );
     if ($stmt) {
         $stmt->bind_param("isss", $statusId, $viewerUid, $viewerName, $vAvVal);
         $stmt->execute();
-        $inserted = $stmt->affected_rows > 0;
         $stmt->close();
-        if ($inserted) {
-            @$conn->query("UPDATE gt_statuses SET view_count = view_count + 1 WHERE id = $statusId");
-            @$conn->query(
-                "INSERT INTO gt_status_analytics_daily (stat_date, total_views) VALUES (CURDATE(), 1)
-                 ON DUPLICATE KEY UPDATE total_views = total_views + 1"
-            );
-            if ($ownerUid !== '') {
-                $uvStmt = @$conn->prepare("UPDATE gt_status_analytics_users SET total_views = total_views + 1 WHERE user_uid = ?");
-                if ($uvStmt) {
-                    $uvStmt->bind_param("s", $ownerUid);
-                    $uvStmt->execute();
-                    $uvStmt->close();
-                }
-            }
-        }
     }
     status_respond(200, ["status" => "success"]);
 }
