@@ -1071,6 +1071,48 @@ if ($action === 'toggle_privacy' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     status_respond(200, ["status" => "success", "is_private" => $newVal === 1]);
 }
 
+// ── 6B. SYNC USER PROFILE AVATAR / NAME TO ACTIVE STATUSES ──────────────────
+if ($action === 'sync_profile' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    $actor = status_resolve_actor($conn, $data);
+    $uid = $actor['verified'] ? $actor['uid'] : status_clean_text($data['user_uid'] ?? '', 128);
+    if ($uid === '') {
+        status_respond(400, ["status" => "error", "message" => "User identity required."]);
+    }
+    $userName = status_clean_text($data['user_name'] ?? '', 100);
+    $rawAvatar = trim((string)($data['user_avatar'] ?? ''));
+    $avatarVal = ($rawAvatar !== '' && preg_match('/^https?:\/\//i', $rawAvatar)) ? status_clean_text($rawAvatar, 500) : null;
+
+    if ($userName !== '') {
+        $stmt = @$conn->prepare("UPDATE gt_statuses SET user_name = ?, user_avatar = ? WHERE user_uid = ? AND expires_at > NOW()");
+        if ($stmt) {
+            $stmt->bind_param("sss", $userName, $avatarVal, $uid);
+            $stmt->execute();
+            $stmt->close();
+        }
+        $uStmt = @$conn->prepare("UPDATE gt_status_analytics_users SET user_name = ?, user_avatar = ? WHERE user_uid = ?");
+        if ($uStmt) {
+            $uStmt->bind_param("sss", $userName, $avatarVal, $uid);
+            $uStmt->execute();
+            $uStmt->close();
+        }
+    } else {
+        $stmt = @$conn->prepare("UPDATE gt_statuses SET user_avatar = ? WHERE user_uid = ? AND expires_at > NOW()");
+        if ($stmt) {
+            $stmt->bind_param("ss", $avatarVal, $uid);
+            $stmt->execute();
+            $stmt->close();
+        }
+        $uStmt = @$conn->prepare("UPDATE gt_status_analytics_users SET user_avatar = ? WHERE user_uid = ?");
+        if ($uStmt) {
+            $uStmt->bind_param("ss", $avatarVal, $uid);
+            $uStmt->execute();
+            $uStmt->close();
+        }
+    }
+    status_invalidate_feed_cache();
+    status_respond(200, ["status" => "success", "user_avatar" => $avatarVal]);
+}
+
 // ── 7. ADMIN OVERVIEW (GTAnalytic) ──────────────────────────────────────────
 if ($action === 'admin_overview') {
     status_require_admin($conn, $data);
