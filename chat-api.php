@@ -662,12 +662,12 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $nameQuery = clean_text($_GET['name'] ?? '', 100);
     if ($idParam === '' && $uid === '' && $nameQuery === '') respond(400, ["status" => "error", "message" => "id, uid, or name is required."]);
 
-    // Override default no-store headers so Cloudflare Edge caches this for 10 min + 15 min SWR
+    // Override default no-store headers so Cloudflare Edge caches this for 2 min + 5 min SWR
     header_remove('Pragma');
     header_remove('Expires');
-    header("Cache-Control: public, max-age=300, s-maxage=600, stale-while-revalidate=900");
-    header("CDN-Cache-Control: public, max-age=600, stale-while-revalidate=900");
-    header("Cloudflare-CDN-Cache-Control: public, max-age=600, stale-while-revalidate=900");
+    header("Cache-Control: public, max-age=60, s-maxage=120, stale-while-revalidate=300");
+    header("CDN-Cache-Control: public, max-age=120, stale-while-revalidate=300");
+    header("Cloudflare-CDN-Cache-Control: public, max-age=120, stale-while-revalidate=300");
 
     if ($idParam === 'system' || $uid === 'system' || ($idParam === '' && $uid === '' && strtolower($nameQuery) === 'ganatube')) {
         respond(200, [
