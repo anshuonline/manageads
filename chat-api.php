@@ -522,27 +522,85 @@ if ($action === 'gifs' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     respond(200, ["status" => "success", "gifs" => $curated]);
 }
 
+function chat_parse_reactions($raw) {
+    if (!$raw) return new stdClass();
+    $decoded = json_decode((string)$raw, true);
+    if (!is_array($decoded) || empty($decoded)) return new stdClass();
+    return $decoded;
+}
+
+function chat_reaction_whitelist() {
+    return ['❤️', '😂', '🔥', '👍', '😮', '😢', '🎵', '🙏'];
+}
+
+function chat_ensure_soft_delete_columns(mysqli $conn) {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    $marker = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_chat_softdel_v2_' . md5(__DIR__);
+    if (@file_exists($marker)) return;
+    $existing = [];
+    $res = @$conn->query("SHOW COLUMNS FROM gt_chat_messages");
+    if ($res) {
+        while ($c = $res->fetch_assoc()) {
+            $existing[$c['Field']] = true;
+        }
+    }
+    $alters = [];
+    if (empty($existing['is_deleted'])) $alters[] = "ADD COLUMN is_deleted TINYINT(1) NOT NULL DEFAULT 0";
+    if (empty($existing['deleted_at'])) $alters[] = "ADD COLUMN deleted_at DATETIME NULL DEFAULT NULL";
+    if (empty($existing['deleted_by'])) $alters[] = "ADD COLUMN deleted_by VARCHAR(32) NULL DEFAULT NULL";
+    if (empty($existing['edited_at'])) $alters[] = "ADD COLUMN edited_at DATETIME NULL DEFAULT NULL";
+    if (empty($existing['reactions_json'])) $alters[] = "ADD COLUMN reactions_json TEXT NULL DEFAULT NULL";
+    if (empty($existing['updated_at'])) $alters[] = "ADD COLUMN updated_at DATETIME NULL DEFAULT NULL";
+    $ok = true;
+    if (!empty($alters)) {
+        $ok = (bool)@$conn->query("ALTER TABLE gt_chat_messages " . implode(', ', $alters));
+    }
+    if ($ok) {
+        @file_put_contents($marker, '1');
+    }
+}
+
 // ── GET messages (polling: ?after_id=lastId&limit=50) ───────
 if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     chat_require_not_banned($conn);
-    // 10 days older chats permanently auto-delete
-    @$conn->query("DELETE FROM gt_chat_messages WHERE created_at < NOW() - INTERVAL 10 DAY");
+    chat_ensure_soft_delete_columns($conn);
+    // User-deleted messages permanently purged from DB after 20 days
+    @$conn->query("DELETE FROM gt_chat_messages WHERE is_deleted = 1 AND deleted_at IS NOT NULL AND deleted_at < NOW() - INTERVAL 20 DAY");
+    // 10 days older chats permanently auto-delete (keep active rows retention)
+    @$conn->query("DELETE FROM gt_chat_messages WHERE is_deleted = 0 AND created_at < NOW() - INTERVAL 10 DAY");
     $after_id = max(0, intval($_GET['after_id'] ?? 0));
+    $before_id = max(0, intval($_GET['before_id'] ?? 0));
     $limit    = min(100, max(1, intval($_GET['limit'] ?? 50)));
 
-    if ($after_id > 0) {
+    if ($before_id > 0) {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
+                                       reactions_json,
+                                       DATE_FORMAT(edited_at, '%Y-%m-%dT%H:%i:%s+05:30') AS edited_at,
                                        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
-                                FROM gt_chat_messages WHERE id > ? ORDER BY id ASC LIMIT ?");
+                                FROM (SELECT * FROM gt_chat_messages WHERE id < ? AND is_deleted = 0 ORDER BY id DESC LIMIT ?) older
+                                ORDER BY id ASC");
+        $stmt->bind_param("ii", $before_id, $limit);
+    } elseif ($after_id > 0) {
+        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
+                                       reply_to_id, reply_to_name, reply_to_message,
+                                       song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
+                                       reactions_json,
+                                       DATE_FORMAT(edited_at, '%Y-%m-%dT%H:%i:%s+05:30') AS edited_at,
+                                       DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
+                                FROM gt_chat_messages WHERE id > ? AND is_deleted = 0 ORDER BY id ASC LIMIT ?");
         $stmt->bind_param("ii", $after_id, $limit);
     } else {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
+                                       reactions_json,
+                                       DATE_FORMAT(edited_at, '%Y-%m-%dT%H:%i:%s+05:30') AS edited_at,
                                        DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
-                                FROM (SELECT * FROM gt_chat_messages ORDER BY id DESC LIMIT ?) recent
+                                FROM (SELECT * FROM gt_chat_messages WHERE is_deleted = 0 ORDER BY id DESC LIMIT ?) recent
                                 ORDER BY id ASC");
         $stmt->bind_param("i", $limit);
     }
@@ -553,9 +611,35 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $row['id'] = intval($row['id']);
         $row['reply_to_id'] = $row['reply_to_id'] !== null ? intval($row['reply_to_id']) : null;
         $row['song_duration'] = $row['song_duration'] !== null ? intval($row['song_duration']) : null;
+        $row['reactions'] = chat_parse_reactions($row['reactions_json'] ?? null);
+        unset($row['reactions_json']);
         $messages[] = $row;
     }
     $stmt->close();
+
+    $deletedIds = [];
+    $dRes = @$conn->query("SELECT id FROM gt_chat_messages WHERE is_deleted = 1 AND deleted_at >= NOW() - INTERVAL 2 DAY ORDER BY deleted_at DESC LIMIT 200");
+    if ($dRes) {
+        while ($dRow = $dRes->fetch_assoc()) {
+            $deletedIds[] = intval($dRow['id']);
+        }
+    }
+
+    $updatedMessages = [];
+    $uRes = @$conn->query("SELECT id, message, reactions_json, DATE_FORMAT(edited_at, '%Y-%m-%dT%H:%i:%s+05:30') AS edited_at
+                           FROM gt_chat_messages
+                           WHERE is_deleted = 0 AND updated_at IS NOT NULL AND updated_at >= NOW() - INTERVAL 2 MINUTE
+                           ORDER BY updated_at DESC LIMIT 100");
+    if ($uRes) {
+        while ($uRow = $uRes->fetch_assoc()) {
+            $updatedMessages[] = [
+                "id" => intval($uRow['id']),
+                "message" => $uRow['message'],
+                "edited_at" => $uRow['edited_at'],
+                "reactions" => chat_parse_reactions($uRow['reactions_json'] ?? null),
+            ];
+        }
+    }
 
     $checkUid = clean_text($_GET['uid'] ?? '', 128);
     $myMute = ["muted" => false];
@@ -580,7 +664,9 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     respond(200, [
         "status" => "success",
         "messages" => $messages,
-        "deleted_ids" => [],
+        "deleted_ids" => $deletedIds,
+        "updated_messages" => $updatedMessages,
+        "has_more" => count($messages) >= $limit,
         "mod_profile" => chat_get_mod_profile($conn),
         "chat_theme" => chat_get_theme($conn),
         "bad_words_override" => chat_get_keyword_overrides($conn),
@@ -615,7 +701,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $replyToName = null;
     $replySnippet = null;
     if ($replyTo > 0) {
-        $stmt = $conn->prepare("SELECT user_name, message, song_title FROM gt_chat_messages WHERE id = ?");
+        $stmt = $conn->prepare("SELECT user_name, message, song_title FROM gt_chat_messages WHERE id = ? AND is_deleted = 0");
         $stmt->bind_param("i", $replyTo);
         $stmt->execute();
         $parent = $stmt->get_result()->fetch_assoc();
@@ -684,19 +770,129 @@ if ($action === 'automod_mute' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     respond(200, ["status" => "success"]);
 }
 
-// ── POST delete own message (disabled — moderators only) ────
+// ── POST delete own message (5-min window, soft-delete, purged after 20 days) ────
 if ($action === 'delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
-    respond(403, ["status" => "error", "message" => "Users cannot delete chat messages. Contact a moderator."]);
+    chat_ensure_soft_delete_columns($conn);
+    $uid = clean_text($data['user_uid'] ?? '', 128);
+    $id = intval($data['id'] ?? 0);
+    if ($uid === '') respond(401, ["status" => "error", "message" => "Please sign in to delete messages."]);
+    chat_require_not_banned($conn, $uid);
+    if ($id <= 0) respond(400, ["status" => "error", "message" => "Invalid message ID."]);
+
+    $stmt = $conn->prepare("SELECT id, user_uid, is_deleted, TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_sec FROM gt_chat_messages WHERE id = ? LIMIT 1");
+    $stmt->bind_param("i", $id);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$row || intval($row['is_deleted']) === 1) {
+        respond(404, ["status" => "error", "message" => "Message not found or already deleted."]);
+    }
+    if ($row['user_uid'] === 'system' || $row['user_uid'] !== $uid) {
+        respond(403, ["status" => "error", "message" => "You can only delete your own messages."]);
+    }
+    if (intval($row['age_sec']) > 300) {
+        respond(403, ["status" => "error", "message" => "Messages can only be deleted within 5 minutes of sending."]);
+    }
+
+    $uStmt = $conn->prepare("UPDATE gt_chat_messages SET is_deleted = 1, deleted_at = NOW(), deleted_by = 'user' WHERE id = ? AND user_uid = ? AND is_deleted = 0");
+    $uStmt->bind_param("is", $id, $uid);
+    $uStmt->execute();
+    $uStmt->close();
+
+    respond(200, ["status" => "success", "id" => $id, "purge_after_days" => 20]);
+}
+
+// ── POST edit own message (5-min window + AutoMod) ───────────
+if ($action === 'edit' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    chat_ensure_soft_delete_columns($conn);
+    $uid = clean_text($data['user_uid'] ?? '', 128);
+    $id = intval($data['id'] ?? 0);
+    $message = clean_text($data['message'] ?? '', 500);
+    if ($uid === '') respond(401, ["status" => "error", "message" => "Please sign in to edit messages."]);
+    chat_require_not_banned($conn, $uid);
+    if ($id <= 0) respond(400, ["status" => "error", "message" => "Invalid message ID."]);
+    if ($message === '') respond(400, ["status" => "error", "message" => "Message cannot be empty."]);
+    chat_moderate_message($conn, $uid, $message);
+
+    $stmt = $conn->prepare("SELECT id, user_uid, is_deleted, TIMESTAMPDIFF(SECOND, created_at, NOW()) AS age_sec FROM gt_chat_messages WHERE id = ? LIMIT 1");
+    $stmt->bind_param("i", $id);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$row || intval($row['is_deleted']) === 1) {
+        respond(404, ["status" => "error", "message" => "Message not found or deleted."]);
+    }
+    if ($row['user_uid'] === 'system' || $row['user_uid'] !== $uid) {
+        respond(403, ["status" => "error", "message" => "You can only edit your own messages."]);
+    }
+    if (intval($row['age_sec']) > 300) {
+        respond(403, ["status" => "error", "message" => "Messages can only be edited within 5 minutes of sending."]);
+    }
+
+    $uStmt = $conn->prepare("UPDATE gt_chat_messages SET message = ?, edited_at = NOW(), updated_at = NOW() WHERE id = ? AND user_uid = ? AND is_deleted = 0");
+    $uStmt->bind_param("sis", $message, $id, $uid);
+    $uStmt->execute();
+    $uStmt->close();
+
+    respond(200, ["status" => "success", "id" => $id, "message" => $message, "edited_at" => date('c')]);
+}
+
+// ── POST toggle reaction on a message ────────────────────────
+if ($action === 'react' && $_SERVER['REQUEST_METHOD'] === 'POST') {
+    chat_ensure_soft_delete_columns($conn);
+    $uid = clean_text($data['user_uid'] ?? '', 128);
+    $id = intval($data['id'] ?? 0);
+    $emoji = trim((string)($data['emoji'] ?? ''));
+    if ($uid === '') respond(401, ["status" => "error", "message" => "Please sign in to react."]);
+    chat_require_not_banned($conn, $uid);
+    if ($id <= 0) respond(400, ["status" => "error", "message" => "Invalid message ID."]);
+    if (!in_array($emoji, chat_reaction_whitelist(), true)) {
+        respond(400, ["status" => "error", "message" => "Unsupported reaction emoji."]);
+    }
+
+    $stmt = $conn->prepare("SELECT id, is_deleted, reactions_json FROM gt_chat_messages WHERE id = ? LIMIT 1");
+    $stmt->bind_param("i", $id);
+    $stmt->execute();
+    $row = $stmt->get_result()->fetch_assoc();
+    $stmt->close();
+
+    if (!$row || intval($row['is_deleted']) === 1) {
+        respond(404, ["status" => "error", "message" => "Message not found or deleted."]);
+    }
+    $reactions = json_decode((string)($row['reactions_json'] ?? ''), true);
+    if (!is_array($reactions)) $reactions = [];
+    $curr = isset($reactions[$emoji]) && is_array($reactions[$emoji]) ? array_values(array_map('strval', $reactions[$emoji])) : [];
+    if (in_array($uid, $curr, true)) {
+        $curr = array_values(array_filter($curr, function($u) use ($uid) { return $u !== $uid; }));
+        if (!empty($curr)) $reactions[$emoji] = $curr;
+        else unset($reactions[$emoji]);
+    } else {
+        $curr[] = $uid;
+        if (count($curr) > 1000) $curr = array_slice($curr, -1000);
+        $reactions[$emoji] = $curr;
+    }
+    $json = !empty($reactions) ? json_encode($reactions, JSON_UNESCAPED_UNICODE) : null;
+    $uStmt = $conn->prepare("UPDATE gt_chat_messages SET reactions_json = ?, updated_at = NOW() WHERE id = ? AND is_deleted = 0");
+    $uStmt->bind_param("si", $json, $id);
+    $uStmt->execute();
+    $uStmt->close();
+
+    respond(200, ["status" => "success", "id" => $id, "reactions" => !empty($reactions) ? $reactions : new stdClass()]);
 }
 
 // ── Admin: Chat Manage Overview ──────────────────────────────
 if ($action === 'admin_overview' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     chat_require_admin($conn, $data);
+    chat_ensure_soft_delete_columns($conn);
     $messages = [];
     $res = $conn->query("SELECT id, user_uid, user_name, user_avatar, user_email, message, song_title, gif_url,
+                                is_deleted, deleted_by,
+                                DATE_FORMAT(deleted_at, '%Y-%m-%dT%H:%i:%s+05:30') AS deleted_at,
                                 DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                          FROM gt_chat_messages ORDER BY id DESC LIMIT 100");
-    if ($res) { while ($r = $res->fetch_assoc()) { $r['id'] = intval($r['id']); $messages[] = $r; } }
+    if ($res) { while ($r = $res->fetch_assoc()) { $r['id'] = intval($r['id']); $r['is_deleted'] = intval($r['is_deleted'] ?? 0); $messages[] = $r; } }
 
     $mutes = [];
     $mRes = @$conn->query("SELECT user_uid, DATE_FORMAT(muted_until, '%Y-%m-%dT%H:%i:%sZ') AS muted_until,
