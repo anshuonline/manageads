@@ -231,13 +231,16 @@ if ($action === 'admin_overview' && ($_SERVER['REQUEST_METHOD'] === 'GET' || $_S
             if ($row['badge_type'] === 'auto_rank' && $rLim > $maxLimit) {
                 $maxLimit = min(200, $rLim);
             }
+            $rowStyle = gt_badge_row_style($row);
             $badges[$bId] = [
                 'id' => $bId,
                 'slug' => (string)$row['slug'],
                 'name' => (string)$row['name'],
                 'short_label' => (string)$row['short_label'],
                 'description' => (string)($row['description'] ?? ''),
-                'icon' => (string)($row['icon'] ?? 'trophy'),
+                'icon' => $rowStyle['icon'],
+                'animation' => $rowStyle['animation'],
+                'color2' => $rowStyle['color2'] ?? '',
                 'color' => (string)($row['color'] ?? '#F50919'),
                 'bg_color' => (string)($row['bg_color'] ?? 'rgba(245, 9, 25, 0.14)'),
                 'badge_type' => (string)($row['badge_type'] ?? 'manual'),
@@ -296,6 +299,8 @@ if ($action === 'admin_overview' && ($_SERVER['REQUEST_METHOD'] === 'GET' || $_S
                 'badge_name' => $badges[$bId]['name'] ?? 'Badge',
                 'badge_short_label' => $badges[$bId]['short_label'] ?? '',
                 'badge_icon' => $badges[$bId]['icon'] ?? 'trophy',
+                'badge_animation' => $badges[$bId]['animation'] ?? 'none',
+                'badge_color2' => $badges[$bId]['color2'] ?? '',
                 'badge_color' => $badges[$bId]['color'] ?? '#F50919',
                 'source' => (string)$r['source'],
                 'is_revoked' => (int)$r['is_revoked'] === 1,
@@ -468,7 +473,10 @@ if ($action === 'admin_create_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $name = badge_clean_str($data['name'] ?? '', 80);
     $shortLabel = badge_clean_str($data['short_label'] ?? '', 28);
     $description = badge_clean_str($data['description'] ?? '', 255);
-    $icon = in_array($data['icon'] ?? '', gt_badge_allowed_icons(), true) ? $data['icon'] : 'trophy';
+    $iconStyle = gt_badge_resolve_icon_ref($data['icon'] ?? '', $data['animation'] ?? null, $data['color2'] ?? null);
+    $icon = $iconStyle['icon'];
+    $animation = $iconStyle['animation'];
+    $color2 = $iconStyle['color2'];
     $color = gt_badge_sanitize_color((string)($data['color'] ?? '#F50919'), '#F50919');
     $badgeType = ($data['badge_type'] ?? 'manual') === 'auto_rank' ? 'auto_rank' : 'manual';
     $rankYear = ($badgeType === 'auto_rank' && !empty($data['rank_year'])) ? max(2020, min(2100, (int)$data['rank_year'])) : null;
@@ -479,6 +487,9 @@ if ($action === 'admin_create_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($name === '') badge_respond(400, ['status' => 'error', 'message' => 'Badge name is required.']);
     if ($shortLabel === '') $shortLabel = strtoupper(badge_clean_str($name, 16));
     if (gt_badge_is_forbidden_pink_purple($color)) {
+        badge_respond(400, ['status' => 'error', 'message' => 'Pink and purple colors are not allowed by GanaTube design rules.']);
+    }
+    if ($color2 !== null && gt_badge_is_forbidden_pink_purple($color2)) {
         badge_respond(400, ['status' => 'error', 'message' => 'Pink and purple colors are not allowed by GanaTube design rules.']);
     }
     if ($badgeType === 'auto_rank' && !$rankLimit) {
@@ -502,12 +513,12 @@ if ($action === 'admin_create_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $bgColor = gt_badge_hex_to_soft_rgba($color, 0.14);
     $stmt = $conn->prepare("INSERT INTO gt_badges
-        (slug, name, short_label, description, icon, color, bg_color, badge_type, rank_year, rank_limit, is_active, sort_order)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        (slug, name, short_label, description, icon, animation, color2, color, bg_color, badge_type, rank_year, rank_limit, is_active, sort_order)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     if (!$stmt) {
         badge_respond(500, ['status' => 'error', 'message' => 'Database error preparing badge insert.']);
     }
-    $stmt->bind_param("ssssssssiiii", $slug, $name, $shortLabel, $description, $icon, $color, $bgColor, $badgeType, $rankYear, $rankLimit, $isActive, $sortOrder);
+    $stmt->bind_param("ssssssssssiiii", $slug, $name, $shortLabel, $description, $icon, $animation, $color2, $color, $bgColor, $badgeType, $rankYear, $rankLimit, $isActive, $sortOrder);
     if (!$stmt->execute()) {
         $err = $stmt->error;
         $stmt->close();
@@ -537,7 +548,21 @@ if ($action === 'admin_update_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $name = isset($data['name']) ? badge_clean_str($data['name'], 80) : (string)$existing['name'];
     $shortLabel = isset($data['short_label']) ? badge_clean_str($data['short_label'], 28) : (string)$existing['short_label'];
     $description = isset($data['description']) ? badge_clean_str($data['description'], 255) : (string)($existing['description'] ?? '');
-    $icon = isset($data['icon']) && in_array($data['icon'], gt_badge_allowed_icons(), true) ? $data['icon'] : (string)$existing['icon'];
+    $existingStyle = gt_badge_row_style($existing);
+    if (isset($data['icon']) || isset($data['animation']) || isset($data['color2'])) {
+        $iconStyle = gt_badge_resolve_icon_ref(
+            $data['icon'] ?? $existing['icon'],
+            $data['animation'] ?? null,
+            array_key_exists('color2', $data) ? $data['color2'] : null
+        );
+        $icon = $iconStyle['icon'];
+        $animation = $iconStyle['animation'];
+        $color2 = $iconStyle['color2'];
+    } else {
+        $icon = $existingStyle['icon'];
+        $animation = $existingStyle['animation'];
+        $color2 = $existingStyle['color2'];
+    }
     $color = isset($data['color']) ? gt_badge_sanitize_color((string)$data['color'], (string)$existing['color']) : (string)$existing['color'];
     $badgeType = isset($data['badge_type']) ? ($data['badge_type'] === 'auto_rank' ? 'auto_rank' : 'manual') : (string)$existing['badge_type'];
     $rankYear = ($badgeType === 'auto_rank')
@@ -554,16 +579,19 @@ if ($action === 'admin_update_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     if (gt_badge_is_forbidden_pink_purple($color)) {
         badge_respond(400, ['status' => 'error', 'message' => 'Pink and purple colors are not allowed by GanaTube design rules.']);
     }
+    if ($color2 !== null && gt_badge_is_forbidden_pink_purple($color2)) {
+        badge_respond(400, ['status' => 'error', 'message' => 'Pink and purple colors are not allowed by GanaTube design rules.']);
+    }
     if ($badgeType === 'auto_rank' && !$rankLimit) {
         badge_respond(400, ['status' => 'error', 'message' => 'Rank limit (1–500) is required for auto-rank badges.']);
     }
 
     $bgColor = gt_badge_hex_to_soft_rgba($color, 0.14);
     $stmt = $conn->prepare("UPDATE gt_badges
-        SET name = ?, short_label = ?, description = ?, icon = ?, color = ?, bg_color = ?,
+        SET name = ?, short_label = ?, description = ?, icon = ?, animation = ?, color2 = ?, color = ?, bg_color = ?,
             badge_type = ?, rank_year = ?, rank_limit = ?, is_active = ?, sort_order = ?
         WHERE id = ?");
-    $stmt->bind_param("sssssssiiiii", $name, $shortLabel, $description, $icon, $color, $bgColor, $badgeType, $rankYear, $rankLimit, $isActive, $sortOrder, $id);
+    $stmt->bind_param("sssssssssiiiii", $name, $shortLabel, $description, $icon, $animation, $color2, $color, $bgColor, $badgeType, $rankYear, $rankLimit, $isActive, $sortOrder, $id);
     $stmt->execute();
     $stmt->close();
     gt_badge_invalidate_cache();
