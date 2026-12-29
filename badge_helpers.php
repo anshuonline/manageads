@@ -53,13 +53,16 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
     }
 
     /**
-     * Resolves icon + animation + secondary color from either explicit fields
-     * or the frontend's packed transport format: "guitar--gradient--06b6d4".
-     * Returns ['icon' => base slug, 'animation' => slug, 'color2' => ?string '#RRGGBB'].
+     * Resolves icon + animation + secondary color + separate icon/text colors
+     * from either explicit fields or the frontend's packed transport format:
+     * "guitar--gradient--06b6d4--ff8800--ffee00"
+     * (segments: icon, animation?, color2?, icon_color?, text_color?).
+     * Returns ['icon', 'animation', 'color2', 'icon_color', 'text_color'] with
+     * colors as ?string '#RRGGBB' (null = auto/accent).
      * Precedence: first valid non-'none' animation wins (explicit, then packed);
-     * explicit valid color2 wins over packed color2.
+     * explicit valid hex wins over packed hex per field.
      */
-    function gt_badge_resolve_icon_ref($rawIcon, $rawAnimation = null, $rawColor2 = null): array {
+    function gt_badge_resolve_icon_ref($rawIcon, $rawAnimation = null, $rawColor2 = null, $rawIconColor = null, $rawTextColor = null): array {
         $parts = explode('--', trim((string)($rawIcon ?? '')));
         $baseIcon = strtolower(trim($parts[0] ?? ''));
         if (!in_array($baseIcon, gt_badge_allowed_icons(), true)) {
@@ -67,11 +70,14 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
         }
 
         $packedAnim = isset($parts[1]) ? gt_badge_sanitize_animation($parts[1], '') : '';
-        $packedColor2 = null;
-        if (isset($parts[2]) && trim($parts[2]) !== '') {
-            $hex = gt_badge_sanitize_color('#' . ltrim(trim($parts[2]), '#'), '');
-            if ($hex !== '') $packedColor2 = $hex;
-        }
+        $packedHex = function ($idx) use ($parts) {
+            if (!isset($parts[$idx]) || trim($parts[$idx]) === '') return null;
+            $hex = gt_badge_sanitize_color('#' . ltrim(trim($parts[$idx]), '#'), '');
+            return $hex !== '' ? $hex : null;
+        };
+        $packedColor2 = $packedHex(2);
+        $packedIconColor = $packedHex(3);
+        $packedTextColor = $packedHex(4);
 
         $explicitAnim = ($rawAnimation !== null && trim((string)$rawAnimation) !== '')
             ? gt_badge_sanitize_animation($rawAnimation, '')
@@ -84,22 +90,31 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
             $animation = 'none';
         }
 
-        $color2 = null;
-        if ($rawColor2 !== null && trim((string)$rawColor2) !== '') {
-            $hex = gt_badge_sanitize_color((string)$rawColor2, '');
-            if ($hex !== '') $color2 = $hex;
-        }
-        if ($color2 === null) $color2 = $packedColor2;
+        $pickHex = function ($raw, $packed) {
+            if ($raw !== null && trim((string)$raw) !== '') {
+                $hex = gt_badge_sanitize_color((string)$raw, '');
+                if ($hex !== '') return $hex;
+            }
+            return $packed;
+        };
 
-        return ['icon' => $baseIcon, 'animation' => $animation, 'color2' => $color2];
+        return [
+            'icon' => $baseIcon,
+            'animation' => $animation,
+            'color2' => $pickHex($rawColor2, $packedColor2),
+            'icon_color' => $pickHex($rawIconColor, $packedIconColor),
+            'text_color' => $pickHex($rawTextColor, $packedTextColor),
+        ];
     }
 
-    /** Normalized style triple for a gt_badges DB row (explicit columns win over packed icon). */
+    /** Normalized style for a gt_badges DB row (explicit columns win over packed icon). */
     function gt_badge_row_style(array $row): array {
         return gt_badge_resolve_icon_ref(
             $row['icon'] ?? 'trophy',
             $row['animation'] ?? null,
-            $row['color2'] ?? null
+            $row['color2'] ?? null,
+            $row['icon_color'] ?? null,
+            $row['text_color'] ?? null
         );
     }
 
@@ -187,6 +202,8 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
                 icon VARCHAR(64) NOT NULL DEFAULT 'trophy',
                 animation VARCHAR(32) NOT NULL DEFAULT 'none',
                 color2 VARCHAR(16) NULL DEFAULT NULL,
+                icon_color VARCHAR(16) NULL DEFAULT NULL,
+                text_color VARCHAR(16) NULL DEFAULT NULL,
                 color VARCHAR(24) NOT NULL DEFAULT '#F50919',
                 bg_color VARCHAR(40) NOT NULL DEFAULT 'rgba(245, 9, 25, 0.14)',
                 badge_type ENUM('auto_rank', 'manual') NOT NULL DEFAULT 'manual',
@@ -257,6 +274,12 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
                 }
                 if (!isset($colInfo['color2'])) {
                     @$conn->query("ALTER TABLE gt_badges ADD COLUMN color2 VARCHAR(16) NULL DEFAULT NULL");
+                }
+                if (!isset($colInfo['icon_color'])) {
+                    @$conn->query("ALTER TABLE gt_badges ADD COLUMN icon_color VARCHAR(16) NULL DEFAULT NULL");
+                }
+                if (!isset($colInfo['text_color'])) {
+                    @$conn->query("ALTER TABLE gt_badges ADD COLUMN text_color VARCHAR(16) NULL DEFAULT NULL");
                 }
                 $iconLen = 0;
                 if (isset($colInfo['icon']['Type']) && preg_match('/\((\d+)\)/', (string)$colInfo['icon']['Type'], $im)) {
@@ -336,6 +359,8 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
             'icon' => $style['icon'],
             'animation' => $style['animation'],
             'color2' => $style['color2'] ?? '',
+            'icon_color' => $style['icon_color'] ?? '',
+            'text_color' => $style['text_color'] ?? '',
             'color' => (string)($badgeRow['color'] ?? '#F50919'),
             'bg_color' => (string)($badgeRow['bg_color'] ?? 'rgba(245, 9, 25, 0.14)'),
             'badge_type' => (string)($badgeRow['badge_type'] ?? 'manual'),
@@ -568,6 +593,8 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
                 'icon' => $b['icon'],
                 'animation' => $b['animation'] ?? 'none',
                 'color2' => $b['color2'] ?? '',
+                'icon_color' => $b['icon_color'] ?? '',
+                'text_color' => $b['text_color'] ?? '',
                 'color' => $b['color'],
                 'bg_color' => $b['bg_color'],
                 'badge_type' => $b['badge_type'],
