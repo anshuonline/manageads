@@ -19,6 +19,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'OPTIONS') {
 
 require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/firebase_auth.php';
+if (is_file(__DIR__ . '/badge_helpers.php')) {
+    require_once __DIR__ . '/badge_helpers.php';
+}
 $conn->set_charset("utf8mb4");
 @$conn->query("SET time_zone = '+05:30'");
 
@@ -767,6 +770,12 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $resolvedPublicId = chat_stable_public_id($email !== '' ? $email : ($uid !== '' ? $uid : $name));
     }
 
+    $profileEmail = ($uRow && !empty($uRow['email'])) ? (string)$uRow['email'] : $email;
+    $profileBadgeInfo = ['active_badge' => null, 'badges' => []];
+    if ($profileEmail !== '' && function_exists('gt_badge_get_public_for_email')) {
+        $profileBadgeInfo = gt_badge_get_public_for_email($conn, $profileEmail);
+    }
+
     respond(200, [
         "status" => "success",
         "profile" => [
@@ -779,6 +788,8 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             "songs_played" => $songsPlayed,
             "now_playing" => $nowPlaying,
             "public_playlists" => $publicPlaylists,
+            "active_badge" => $profileBadgeInfo['active_badge'],
+            "badges" => $profileBadgeInfo['badges'],
         ],
     ]);
 }
@@ -795,8 +806,10 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $before_id = max(0, intval($_GET['before_id'] ?? 0));
     $limit    = min(100, max(1, intval($_GET['limit'] ?? 50)));
 
+    $badgeMap = function_exists('gt_badge_get_active_map') ? gt_badge_get_active_map($conn) : [];
+
     if ($before_id > 0) {
-        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
+        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, user_email, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
                                        reactions_json,
@@ -806,7 +819,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
                                 ORDER BY id ASC");
         $stmt->bind_param("ii", $before_id, $limit);
     } elseif ($after_id > 0) {
-        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
+        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, user_email, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
                                        reactions_json,
@@ -815,7 +828,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
                                 FROM gt_chat_messages WHERE id > ? AND is_deleted = 0 ORDER BY id ASC LIMIT ?");
         $stmt->bind_param("ii", $after_id, $limit);
     } else {
-        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, message,
+        $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, user_email, message,
                                        reply_to_id, reply_to_name, reply_to_message,
                                        song_video_id, song_title, song_channel, song_thumbnail, song_duration, gif_url,
                                        reactions_json,
@@ -833,10 +846,31 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $row['reply_to_id'] = $row['reply_to_id'] !== null ? intval($row['reply_to_id']) : null;
         $row['song_duration'] = $row['song_duration'] !== null ? intval($row['song_duration']) : null;
         $row['reactions'] = chat_parse_reactions($row['reactions_json'] ?? null);
+        $emLower = strtolower(trim((string)($row['user_email'] ?? '')));
+        $row['user_badge'] = ($emLower !== '' && isset($badgeMap[$emLower])) ? $badgeMap[$emLower] : null;
         unset($row['reactions_json']);
+        unset($row['user_email']);
         $messages[] = $row;
     }
     $stmt->close();
+
+    // Live uid => activeBadge snapshot for all active chat participants (ZERO emails exposed)
+    $activeBadgesByUid = [];
+    if (!empty($badgeMap)) {
+        $bUidRes = @$conn->query("SELECT DISTINCT user_uid, LOWER(TRIM(user_email)) AS em
+                                  FROM gt_chat_messages
+                                  WHERE is_deleted = 0 AND user_email IS NOT NULL AND user_email != ''
+                                  LIMIT 250");
+        if ($bUidRes) {
+            while ($bu = $bUidRes->fetch_assoc()) {
+                $bEm = (string)($bu['em'] ?? '');
+                $bUid = (string)($bu['user_uid'] ?? '');
+                if ($bUid !== '' && $bEm !== '' && isset($badgeMap[$bEm])) {
+                    $activeBadgesByUid[$bUid] = $badgeMap[$bEm];
+                }
+            }
+        }
+    }
 
     $deletedIds = [];
     $dRes = @$conn->query("SELECT id FROM gt_chat_messages WHERE is_deleted = 1 AND deleted_at >= NOW() - INTERVAL 2 DAY ORDER BY deleted_at DESC LIMIT 200");
@@ -887,6 +921,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         "messages" => $messages,
         "deleted_ids" => $deletedIds,
         "updated_messages" => $updatedMessages,
+        "active_badges" => !empty($activeBadgesByUid) ? $activeBadgesByUid : new stdClass(),
         "has_more" => count($messages) >= $limit,
         "mod_profile" => chat_get_mod_profile($conn),
         "chat_theme" => chat_get_theme($conn),
@@ -973,6 +1008,9 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $saved['id'] = intval($saved['id']);
     $saved['reply_to_id'] = $saved['reply_to_id'] !== null ? intval($saved['reply_to_id']) : null;
     $saved['song_duration'] = $saved['song_duration'] !== null ? intval($saved['song_duration']) : null;
+    $senderEmLower = strtolower(trim($email));
+    $senderBadgeMap = function_exists('gt_badge_get_active_map') ? gt_badge_get_active_map($conn) : [];
+    $saved['user_badge'] = ($senderEmLower !== '' && isset($senderBadgeMap[$senderEmLower])) ? $senderBadgeMap[$senderEmLower] : null;
 
     respond(200, ["status" => "success", "message" => $saved]);
 }
