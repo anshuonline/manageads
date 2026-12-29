@@ -523,7 +523,7 @@ if ($action === 'admin_create_badge' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $bgColor = gt_badge_hex_to_soft_rgba($color, 0.14);
     $stmt = $conn->prepare("INSERT INTO gt_badges
         (slug, name, short_label, description, icon, animation, color2, icon_color, text_color, color, bg_color, badge_type, rank_year, rank_limit, is_active, sort_order)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
     if (!$stmt) {
         badge_respond(500, ['status' => 'error', 'message' => 'Database error preparing badge insert.']);
     }
