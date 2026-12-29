@@ -562,6 +562,227 @@ function chat_ensure_soft_delete_columns(mysqli $conn) {
     }
 }
 
+function chat_stable_public_id($seed) {
+    $h = sprintf('%u', crc32((string)$seed . '|gtuid_salt_v1'));
+    $num = 100000 + (intval($h) % 900000);
+    return 'gtuid' . $num;
+}
+
+function chat_ensure_public_id_column(mysqli $conn) {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    $marker = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_user_pubid_v1_' . md5(__DIR__);
+    if (@file_exists($marker)) return;
+    $res = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'public_id'");
+    if ($res && $res->num_rows > 0) {
+        @file_put_contents($marker, '1');
+        return;
+    }
+    $ok = @$conn->query("ALTER TABLE user_profiles ADD COLUMN public_id VARCHAR(32) NULL DEFAULT NULL, ADD UNIQUE INDEX idx_user_public_id (public_id)");
+    if ($ok) @file_put_contents($marker, '1');
+}
+
+function chat_get_or_create_public_id(mysqli $conn, $email, $fallbackSeed = '') {
+    if ($email === '') return chat_stable_public_id($fallbackSeed);
+    chat_ensure_public_id_column($conn);
+    $st = @$conn->prepare("SELECT public_id FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
+    if ($st) {
+        $st->bind_param("s", $email);
+        $st->execute();
+        $r = $st->get_result()->fetch_assoc();
+        $st->close();
+        if (!empty($r['public_id'])) return (string)$r['public_id'];
+    }
+    $candidate = chat_stable_public_id($email);
+    $up = @$conn->prepare("UPDATE user_profiles SET public_id = ? WHERE LOWER(email) = LOWER(?) AND (public_id IS NULL OR public_id = '')");
+    if ($up) {
+        $up->bind_param("ss", $candidate, $email);
+        $up->execute();
+        $up->close();
+    }
+    $st2 = @$conn->prepare("SELECT public_id FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
+    if ($st2) {
+        $st2->bind_param("s", $email);
+        $st2->execute();
+        $r2 = $st2->get_result()->fetch_assoc();
+        $st2->close();
+        if (!empty($r2['public_id'])) return (string)$r2['public_id'];
+    }
+    return $candidate;
+}
+
+// ── GET public chat user profile (Cloudflare Edge cached, ZERO email leak) ──
+if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+    $idParam = clean_text($_GET['id'] ?? '', 64);
+    $uid = clean_text($_GET['uid'] ?? '', 128);
+    $nameQuery = clean_text($_GET['name'] ?? '', 100);
+    if ($idParam === '' && $uid === '' && $nameQuery === '') respond(400, ["status" => "error", "message" => "id, uid, or name is required."]);
+
+    // Override default no-store headers so Cloudflare Edge caches this for 10 min + 15 min SWR
+    header_remove('Pragma');
+    header_remove('Expires');
+    header("Cache-Control: public, max-age=300, s-maxage=600, stale-while-revalidate=900");
+    header("CDN-Cache-Control: public, max-age=600, stale-while-revalidate=900");
+    header("Cloudflare-CDN-Cache-Control: public, max-age=600, stale-while-revalidate=900");
+
+    if ($idParam === 'system' || $uid === 'system' || ($idParam === '' && $uid === '' && strtolower($nameQuery) === 'ganatube')) {
+        respond(200, [
+            "status" => "success",
+            "profile" => [
+                "uid" => "system",
+                "public_id" => "system",
+                "name" => "GanaTube",
+                "avatar" => "ganatube-logo.webp",
+                "is_official" => true,
+                "joined_at" => "2025-01-01T00:00:00+05:30",
+                "songs_played" => null,
+                "now_playing" => null,
+                "public_playlists" => [],
+            ],
+        ]);
+    }
+
+    chat_ensure_public_id_column($conn);
+    $name = $nameQuery !== '' ? $nameQuery : 'User';
+    $avatar = null;
+    $email = '';
+    $joinedAt = null;
+    $songsPlayed = 0;
+    $nowPlaying = null;
+    $publicPlaylists = [];
+    $resolvedPublicId = ($idParam !== '' && preg_match('/^gtuid\d+$/i', $idParam)) ? strtolower($idParam) : '';
+
+    $uRow = null;
+    if ($resolvedPublicId !== '') {
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
+                                         recent_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
+                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+                                  FROM user_profiles WHERE LOWER(public_id) = LOWER(?) LIMIT 1");
+        if ($uStmt) {
+            $uStmt->bind_param("s", $resolvedPublicId);
+            $uStmt->execute();
+            $uRow = $uStmt->get_result()->fetch_assoc();
+            $uStmt->close();
+        }
+    }
+
+    if (!$uRow && $uid !== '') {
+        $mStmt = @$conn->prepare("SELECT MAX(user_name) AS user_name, MAX(user_avatar) AS user_avatar,
+                                         MAX(user_email) AS user_email,
+                                         DATE_FORMAT(MIN(created_at), '%Y-%m-%dT%H:%i:%s+05:30') AS first_seen
+                                  FROM gt_chat_messages WHERE user_uid = ? LIMIT 1");
+        if ($mStmt) {
+            $mStmt->bind_param("s", $uid);
+            $mStmt->execute();
+            $mRow = $mStmt->get_result()->fetch_assoc();
+            $mStmt->close();
+            if ($mRow) {
+                if (!empty($mRow['user_name'])) $name = $mRow['user_name'];
+                if (!empty($mRow['user_avatar'])) $avatar = $mRow['user_avatar'];
+                if (!empty($mRow['user_email'])) $email = trim((string)$mRow['user_email']);
+                if (!empty($mRow['first_seen'])) $joinedAt = $mRow['first_seen'];
+            }
+        }
+    }
+
+    if (!$uRow && $email !== '') {
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
+                                         recent_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
+                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+                                  FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
+        if ($uStmt) {
+            $uStmt->bind_param("s", $email);
+            $uStmt->execute();
+            $uRow = $uStmt->get_result()->fetch_assoc();
+            $uStmt->close();
+        }
+    } elseif (!$uRow && $nameQuery !== '') {
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
+                                         recent_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
+                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+                                  FROM user_profiles WHERE LOWER(display_name) = LOWER(?) LIMIT 1");
+        if ($uStmt) {
+            $uStmt->bind_param("s", $nameQuery);
+            $uStmt->execute();
+            $uRow = $uStmt->get_result()->fetch_assoc();
+            $uStmt->close();
+        }
+    }
+
+    if ($uRow) {
+        if (!empty($uRow['display_name'])) $name = $uRow['display_name'];
+        if (!empty($uRow['photo_url'])) $avatar = $uRow['photo_url'];
+        if (!empty($uRow['created_at'])) $joinedAt = $uRow['created_at'];
+        $songsPlayed = intval($uRow['total_plays'] ?? 0);
+        $resolvedPublicId = !empty($uRow['public_id'])
+            ? (string)$uRow['public_id']
+            : chat_get_or_create_public_id($conn, (string)($uRow['email'] ?? $email), $uid);
+        if (isset($uRow['upd_age_sec']) && intval($uRow['upd_age_sec']) <= 900 && !empty($uRow['recent_plays'])) {
+            $recent = json_decode((string)$uRow['recent_plays'], true);
+            $first = (is_array($recent) && isset($recent[0]) && is_array($recent[0])) ? $recent[0] : null;
+            if ($first && !empty($first['title'])) {
+                $nowPlaying = [
+                    "videoId" => clean_text($first['videoId'] ?? ($first['video_id'] ?? ($first['id'] ?? '')), 32) ?: null,
+                    "title" => clean_text($first['title'], 200),
+                    "channelTitle" => clean_text($first['channelTitle'] ?? ($first['artist'] ?? ''), 120),
+                    "thumbnail" => clean_text($first['thumbnailHigh'] ?? ($first['thumbnail'] ?? ''), 500),
+                ];
+            }
+        }
+        $lookupEmail = !empty($uRow['email']) ? trim((string)$uRow['email']) : $email;
+        if ($lookupEmail !== '') {
+            $pStmt = @$conn->prepare("SELECT playlist_id, playlist_name, songs, COALESCE(play_count, 0) AS play_count,
+                                             DATE_FORMAT(updated_at, '%Y-%m-%dT%H:%i:%s+05:30') AS updated_at
+                                      FROM user_playlists
+                                      WHERE LOWER(email) = LOWER(?) AND is_public = 1
+                                      ORDER BY updated_at DESC LIMIT 30");
+            if ($pStmt) {
+                $pStmt->bind_param("s", $lookupEmail);
+                $pStmt->execute();
+                $pRes = $pStmt->get_result();
+                while ($p = $pRes->fetch_assoc()) {
+                    $songs = json_decode((string)($p['songs'] ?? '[]'), true);
+                    if (!is_array($songs)) $songs = [];
+                    $firstSong = isset($songs[0]) && is_array($songs[0]) ? $songs[0] : null;
+                    $cover = $firstSong ? clean_text($firstSong['thumbnailHigh'] ?? ($firstSong['thumbnail'] ?? ''), 500) : '';
+                    $publicPlaylists[] = [
+                        "playlist_id" => $p['playlist_id'],
+                        "name" => $p['playlist_name'],
+                        "song_count" => count($songs),
+                        "cover_image" => $cover !== '' ? $cover : null,
+                        "play_count" => intval($p['play_count'] ?? 0),
+                        "updated_at" => $p['updated_at'],
+                    ];
+                }
+                $pStmt->close();
+            }
+        }
+    }
+
+    if ($resolvedPublicId === '') {
+        $resolvedPublicId = chat_stable_public_id($email !== '' ? $email : ($uid !== '' ? $uid : $name));
+    }
+
+    respond(200, [
+        "status" => "success",
+        "profile" => [
+            "uid" => $resolvedPublicId,
+            "public_id" => $resolvedPublicId,
+            "name" => $name,
+            "avatar" => $avatar,
+            "is_official" => false,
+            "joined_at" => $joinedAt,
+            "songs_played" => $songsPlayed,
+            "now_playing" => $nowPlaying,
+            "public_playlists" => $publicPlaylists,
+        ],
+    ]);
+}
+
 // ── GET messages (polling: ?after_id=lastId&limit=50) ───────
 if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     chat_require_not_banned($conn);

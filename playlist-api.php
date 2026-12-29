@@ -29,12 +29,12 @@ if ($action === 'getPlaylists') {
     $email = $conn->real_escape_string($fbUser['email']);
 
     $sql = "
-        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, 1 as is_owner, p.email as owner_email, u.display_name, p.play_count
+        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, 1 as is_owner, p.email as owner_email, u.display_name, u.photo_url as owner_avatar, p.play_count
         FROM user_playlists p 
         LEFT JOIN user_profiles u ON p.email = u.email
         WHERE p.email = '$email'
         UNION
-        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, s.saved_at as created_at, p.updated_at, 0 as is_owner, p.email as owner_email, u.display_name, p.play_count
+        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, s.saved_at as created_at, p.updated_at, 0 as is_owner, p.email as owner_email, u.display_name, u.photo_url as owner_avatar, p.play_count
         FROM saved_playlists s
         JOIN user_playlists p ON s.playlist_id = p.playlist_id
         LEFT JOIN user_profiles u ON p.email = u.email
@@ -56,6 +56,7 @@ if ($action === 'getPlaylists') {
                 "is_owner" => $isOwner,
                 "owner_email" => $isOwner ? $row['owner_email'] : "",
                 "owner" => $ownerName,
+                "owner_avatar" => !empty($row['owner_avatar']) ? $row['owner_avatar'] : null,
                 "play_count" => (int)$row['play_count'],
                 "created_at" => $row['created_at'],
                 "updated_at" => $row['updated_at']
@@ -78,7 +79,7 @@ elseif ($action === 'getPublicPlaylist') {
         exit;
     }
 
-    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name 
+    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, u.photo_url as owner_avatar 
             FROM user_playlists p 
             LEFT JOIN user_profiles u ON p.email = u.email 
             WHERE p.playlist_id = '$playlist_id'";
@@ -98,6 +99,7 @@ elseif ($action === 'getPublicPlaylist') {
                     "is_public" => (bool)$row['is_public'],
                     "songs" => json_decode($row['songs']),
                     "owner" => $ownerName,
+                    "owner_avatar" => !empty($row['owner_avatar']) ? $row['owner_avatar'] : null,
                     "is_owner" => $isOwner,
                     "owner_email" => $isOwner ? $row['email'] : "",
                     "play_count" => (int)$row['play_count'],
@@ -153,7 +155,7 @@ elseif ($action === 'getAllPublicPlaylists') {
     // Optional: filter by search query
     $query = isset($_GET['q']) ? $conn->real_escape_string($_GET['q']) : '';
     
-    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, u.display_name 
+    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, u.photo_url as owner_avatar 
             FROM user_playlists p 
             LEFT JOIN user_profiles u ON p.email = u.email 
             WHERE p.is_public = 1";
@@ -176,6 +178,8 @@ elseif ($action === 'getAllPublicPlaylists') {
                 "is_public" => (bool)$row['is_public'],
                 "songs" => json_decode($row['songs']),
                 "owner" => $ownerName,
+                "owner_avatar" => !empty($row['owner_avatar']) ? $row['owner_avatar'] : null,
+                "play_count" => (int)($row['play_count'] ?? 0),
                 "created_at" => $row['created_at'],
                 "updated_at" => $row['updated_at']
             ];
