@@ -36,6 +36,12 @@ if ($col_check_photo && $col_check_photo->num_rows == 0) {
     @$conn->query("ALTER TABLE user_profiles ADD COLUMN photo_url VARCHAR(500) DEFAULT NULL");
 }
 
+// Ensure hide_profile_pic column exists (global avatar privacy toggle)
+$col_check_hide_pic = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_profile_pic'");
+if ($col_check_hide_pic && $col_check_hide_pic->num_rows == 0) {
+    @$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
+}
+
 // Ensure password_hash, security_question, security_answer_hash columns exist
 $col_check_pw = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'password_hash'");
 if ($col_check_pw && $col_check_pw->num_rows == 0) {
@@ -322,7 +328,7 @@ if ($action === 'getProfile') {
     $name = isset($_GET['name']) ? $conn->real_escape_string(trim($_GET['name'])) : $conn->real_escape_string($fbUser['name']);
     $photo = isset($_GET['photo']) ? $conn->real_escape_string(trim($_GET['photo'])) : $conn->real_escape_string($fbUser['picture']);
 
-    $sql = "SELECT display_name, photo_url, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays, CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password FROM user_profiles WHERE email = '$email'";
+    $sql = "SELECT display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays, CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password FROM user_profiles WHERE email = '$email'";
     $result = $conn->query($sql);
 
     if ($result && $result->num_rows > 0) {
@@ -367,6 +373,7 @@ if ($action === 'getProfile') {
             "status" => "success",
             "display_name" => $row['display_name'],
             "photo_url" => $row['photo_url'] ?? null,
+            "hide_profile_pic" => ((int)($row['hide_profile_pic'] ?? 0) === 1),
             "preferred_languages" => json_decode($row['preferred_languages']),
             "liked_songs" => json_decode($row['liked_songs']),
             "recent_plays" => $recentPlays,
@@ -399,6 +406,24 @@ if ($action === 'getProfile') {
         ]);
     }
 } 
+elseif ($action === 'updateAvatarPrivacy') {
+    $fbUser = gtRequireAuthUser($conn);
+    $data = json_decode(file_get_contents("php://input"), true) ?: [];
+    $emailRaw = strtolower(trim($fbUser['email']));
+    $email = $conn->real_escape_string($emailRaw);
+    $hidePic = !empty($data['hide_profile_pic']) ? 1 : 0;
+
+    $conn->query("INSERT INTO user_profiles (email, hide_profile_pic, preferred_languages, liked_songs, recent_plays, listening_preferences)
+                  VALUES ('$email', $hidePic, '[]', '[]', '[]', '{}')
+                  ON DUPLICATE KEY UPDATE hide_profile_pic = $hidePic");
+
+    if ($hidePic === 1) {
+        @$conn->query("UPDATE gt_chat_messages SET user_avatar = NULL WHERE LOWER(TRIM(user_email)) = '$email'");
+    }
+
+    echo json_encode(["status" => "success", "hide_profile_pic" => ($hidePic === 1)]);
+    exit;
+}
 elseif ($action === 'updateProfile') {
     $fbUser = gtRequireAuthUser($conn);
     $data = json_decode(file_get_contents("php://input"), true);
@@ -595,7 +620,7 @@ elseif ($action === 'leaderboard') {
         header_remove("CDN-Cache-Control");
     }
 
-    $topSql = "SELECT email, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays, liked_songs
+    $topSql = "SELECT email, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays, liked_songs
                FROM user_profiles
                WHERE COALESCE(total_plays, 0) > 0 AND COALESCE(is_closed, 0) = 0
                ORDER BY total_plays DESC, email ASC
@@ -627,7 +652,7 @@ elseif ($action === 'leaderboard') {
             $leaders[] = [
                 'rank' => $rank,
                 'name' => $rawName,
-                'photo_url' => $row['photo_url'] ?: null,
+                'photo_url' => ((int)($row['hide_profile_pic'] ?? 0) === 1) ? null : ($row['photo_url'] ?: null),
                 'total_plays' => $plays,
                 'liked_count' => $likedCount,
                 'uid' => substr(hash('sha256', $emailLower), 0, 12),

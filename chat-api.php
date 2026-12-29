@@ -586,6 +586,34 @@ function chat_ensure_public_id_column(mysqli $conn) {
     if ($ok) @file_put_contents($marker, '1');
 }
 
+function chat_ensure_hide_pic_column(mysqli $conn) {
+    static $checked = false;
+    if ($checked) return;
+    $checked = true;
+    $marker = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_user_hidepic_v1_' . md5(__DIR__);
+    if (@file_exists($marker)) return;
+    $res = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_profile_pic'");
+    if ($res && $res->num_rows > 0) {
+        @file_put_contents($marker, '1');
+        return;
+    }
+    $ok = @$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
+    if ($ok) @file_put_contents($marker, '1');
+}
+
+function chat_get_hidden_avatar_emails(mysqli $conn) {
+    chat_ensure_hide_pic_column($conn);
+    $hidden = [];
+    $res = @$conn->query("SELECT LOWER(TRIM(email)) AS em FROM user_profiles WHERE hide_profile_pic = 1");
+    if ($res) {
+        while ($r = $res->fetch_assoc()) {
+            $em = (string)($r['em'] ?? '');
+            if ($em !== '') $hidden[$em] = true;
+        }
+    }
+    return $hidden;
+}
+
 function chat_get_or_create_public_id(mysqli $conn, $email, $fallbackSeed = '') {
     if ($email === '') return chat_stable_public_id($fallbackSeed);
     chat_ensure_public_id_column($conn);
@@ -647,8 +675,10 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
 
     chat_ensure_public_id_column($conn);
+    chat_ensure_hide_pic_column($conn);
     $name = $nameQuery !== '' ? $nameQuery : 'User';
     $avatar = null;
+    $hideProfilePic = false;
     $email = '';
     $joinedAt = null;
     $songsPlayed = 0;
@@ -658,10 +688,8 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
 
     $uRow = null;
     if ($resolvedPublicId !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
-                                         recent_plays,
-                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
-                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(public_id) = LOWER(?) LIMIT 1");
         if ($uStmt) {
             $uStmt->bind_param("s", $resolvedPublicId);
@@ -691,10 +719,8 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
 
     if (!$uRow && $email !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
-                                         recent_plays,
-                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
-                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
         if ($uStmt) {
             $uStmt->bind_param("s", $email);
@@ -703,10 +729,8 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             $uStmt->close();
         }
     } elseif (!$uRow && $nameQuery !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(total_plays, 0) AS total_plays,
-                                         recent_plays,
-                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at,
-                                         TIMESTAMPDIFF(SECOND, updated_at, NOW()) AS upd_age_sec
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+                                         DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(display_name) = LOWER(?) LIMIT 1");
         if ($uStmt) {
             $uStmt->bind_param("s", $nameQuery);
@@ -718,24 +742,20 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
 
     if ($uRow) {
         if (!empty($uRow['display_name'])) $name = $uRow['display_name'];
-        if (!empty($uRow['photo_url'])) $avatar = $uRow['photo_url'];
+        $hideProfilePic = ((int)($uRow['hide_profile_pic'] ?? 0) === 1);
+        if ($hideProfilePic) {
+            $avatar = null;
+        } elseif (!empty($uRow['photo_url'])) {
+            $avatar = $uRow['photo_url'];
+        }
         if (!empty($uRow['created_at'])) $joinedAt = $uRow['created_at'];
         $songsPlayed = intval($uRow['total_plays'] ?? 0);
         $resolvedPublicId = !empty($uRow['public_id'])
             ? (string)$uRow['public_id']
             : chat_get_or_create_public_id($conn, (string)($uRow['email'] ?? $email), $uid);
-        if (isset($uRow['upd_age_sec']) && intval($uRow['upd_age_sec']) <= 900 && !empty($uRow['recent_plays'])) {
-            $recent = json_decode((string)$uRow['recent_plays'], true);
-            $first = (is_array($recent) && isset($recent[0]) && is_array($recent[0])) ? $recent[0] : null;
-            if ($first && !empty($first['title'])) {
-                $nowPlaying = [
-                    "videoId" => clean_text($first['videoId'] ?? ($first['video_id'] ?? ($first['id'] ?? '')), 32) ?: null,
-                    "title" => clean_text($first['title'], 200),
-                    "channelTitle" => clean_text($first['channelTitle'] ?? ($first['artist'] ?? ''), 120),
-                    "thumbnail" => clean_text($first['thumbnailHigh'] ?? ($first['thumbnail'] ?? ''), 500),
-                ];
-            }
-        }
+        // Do not infer live "Playing" state from recent_plays/updated_at — any profile edit
+        // bumps updated_at and there is no pause/stop signal, plus this response is CF-cached.
+        $nowPlaying = null;
         $lookupEmail = !empty($uRow['email']) ? trim((string)$uRow['email']) : $email;
         if ($lookupEmail !== '') {
             $pStmt = @$conn->prepare("SELECT playlist_id, playlist_name, songs, COALESCE(play_count, 0) AS play_count,
@@ -783,6 +803,7 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             "public_id" => $resolvedPublicId,
             "name" => $name,
             "avatar" => $avatar,
+            "hide_profile_pic" => $hideProfilePic,
             "is_official" => false,
             "joined_at" => $joinedAt,
             "songs_played" => $songsPlayed,
@@ -807,6 +828,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $limit    = min(100, max(1, intval($_GET['limit'] ?? 50)));
 
     $badgeMap = function_exists('gt_badge_get_active_map') ? gt_badge_get_active_map($conn) : [];
+    $hiddenAvatarEmails = chat_get_hidden_avatar_emails($conn);
 
     if ($before_id > 0) {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, user_email, message,
@@ -847,6 +869,9 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $row['song_duration'] = $row['song_duration'] !== null ? intval($row['song_duration']) : null;
         $row['reactions'] = chat_parse_reactions($row['reactions_json'] ?? null);
         $emLower = strtolower(trim((string)($row['user_email'] ?? '')));
+        if ($emLower !== '' && isset($hiddenAvatarEmails[$emLower])) {
+            $row['user_avatar'] = null;
+        }
         $row['user_badge'] = ($emLower !== '' && isset($badgeMap[$emLower])) ? $badgeMap[$emLower] : null;
         unset($row['reactions_json']);
         unset($row['user_email']);
@@ -857,10 +882,12 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     // Live uid => activeBadge snapshot for all active chat participants (ZERO emails exposed)
     $activeBadgesByUid = [];
     if (!empty($badgeMap)) {
-        $bUidRes = @$conn->query("SELECT DISTINCT user_uid, LOWER(TRIM(user_email)) AS em
+        $bUidRes = @$conn->query("SELECT user_uid, LOWER(TRIM(user_email)) AS em
                                   FROM gt_chat_messages
                                   WHERE is_deleted = 0 AND user_email IS NOT NULL AND user_email != ''
-                                  LIMIT 250");
+                                  GROUP BY user_uid, LOWER(TRIM(user_email))
+                                  ORDER BY MAX(id) DESC
+                                  LIMIT 500");
         if ($bUidRes) {
             while ($bu = $bUidRes->fetch_assoc()) {
                 $bEm = (string)($bu['em'] ?? '');
@@ -938,6 +965,19 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $avatar   = clean_text($data['user_avatar'] ?? '', 500);
     $email    = clean_text($data['user_email'] ?? '', 191);
+    if ($email !== '') {
+        chat_ensure_hide_pic_column($conn);
+        $hpStmt = @$conn->prepare("SELECT hide_profile_pic FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
+        if ($hpStmt) {
+            $hpStmt->bind_param("s", $email);
+            $hpStmt->execute();
+            $hpRow = $hpStmt->get_result()->fetch_assoc();
+            $hpStmt->close();
+            if ($hpRow && (int)($hpRow['hide_profile_pic'] ?? 0) === 1) {
+                $avatar = '';
+            }
+        }
+    }
     $message  = clean_text($data['message'] ?? '', 500);
     $song     = is_array($data['song'] ?? null) ? $data['song'] : null;
     $replyTo  = intval($data['reply_to_id'] ?? 0);
