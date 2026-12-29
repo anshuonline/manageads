@@ -28,18 +28,22 @@ $col_check_hide_pic = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_
 if ($col_check_hide_pic && $col_check_hide_pic->num_rows == 0) {
     @$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
 }
+$col_check_custom_av = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'custom_avatar_url'");
+if ($col_check_custom_av && $col_check_custom_av->num_rows == 0) {
+    @$conn->query("ALTER TABLE user_profiles ADD COLUMN custom_avatar_url VARCHAR(500) DEFAULT NULL");
+}
 
 if ($action === 'getPlaylists') {
     $fbUser = gtRequireAuthUser($conn);
     $email = $conn->real_escape_string($fbUser['email']);
 
     $sql = "
-        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, 1 as is_owner, p.email as owner_email, u.display_name, u.photo_url as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic, p.play_count
+        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, 1 as is_owner, p.email as owner_email, u.display_name, COALESCE(NULLIF(u.custom_avatar_url, ''), u.photo_url) as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic, p.play_count
         FROM user_playlists p 
         LEFT JOIN user_profiles u ON p.email = u.email
         WHERE p.email = '$email'
         UNION
-        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, s.saved_at as created_at, p.updated_at, 0 as is_owner, p.email as owner_email, u.display_name, u.photo_url as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic, p.play_count
+        SELECT p.playlist_id, p.playlist_name, p.is_public, p.songs, s.saved_at as created_at, p.updated_at, 0 as is_owner, p.email as owner_email, u.display_name, COALESCE(NULLIF(u.custom_avatar_url, ''), u.photo_url) as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic, p.play_count
         FROM saved_playlists s
         JOIN user_playlists p ON s.playlist_id = p.playlist_id
         LEFT JOIN user_profiles u ON p.email = u.email
@@ -84,7 +88,7 @@ elseif ($action === 'getPublicPlaylist') {
         exit;
     }
 
-    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, u.photo_url as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic 
+    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, COALESCE(NULLIF(u.custom_avatar_url, ''), u.photo_url) as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic 
             FROM user_playlists p 
             LEFT JOIN user_profiles u ON p.email = u.email 
             WHERE p.playlist_id = '$playlist_id'";
@@ -160,7 +164,7 @@ elseif ($action === 'getAllPublicPlaylists') {
     // Optional: filter by search query
     $query = isset($_GET['q']) ? $conn->real_escape_string($_GET['q']) : '';
     
-    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, u.photo_url as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic 
+    $sql = "SELECT p.playlist_id, p.email, p.playlist_name, p.is_public, p.songs, p.created_at, p.updated_at, p.play_count, u.display_name, COALESCE(NULLIF(u.custom_avatar_url, ''), u.photo_url) as owner_avatar, COALESCE(u.hide_profile_pic, 0) as hide_profile_pic 
             FROM user_playlists p 
             LEFT JOIN user_profiles u ON p.email = u.email 
             WHERE p.is_public = 1";

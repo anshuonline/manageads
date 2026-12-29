@@ -36,10 +36,14 @@ if ($col_check_photo && $col_check_photo->num_rows == 0) {
     @$conn->query("ALTER TABLE user_profiles ADD COLUMN photo_url VARCHAR(500) DEFAULT NULL");
 }
 
-// Ensure hide_profile_pic column exists (global avatar privacy toggle)
+// Ensure hide_profile_pic & custom_avatar_url columns exist (global avatar prefs)
 $col_check_hide_pic = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_profile_pic'");
 if ($col_check_hide_pic && $col_check_hide_pic->num_rows == 0) {
     @$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
+}
+$col_check_custom_av = $conn->query("SHOW COLUMNS FROM user_profiles LIKE 'custom_avatar_url'");
+if ($col_check_custom_av && $col_check_custom_av->num_rows == 0) {
+    @$conn->query("ALTER TABLE user_profiles ADD COLUMN custom_avatar_url VARCHAR(500) DEFAULT NULL");
 }
 
 // Ensure password_hash, security_question, security_answer_hash columns exist
@@ -328,7 +332,7 @@ if ($action === 'getProfile') {
     $name = isset($_GET['name']) ? $conn->real_escape_string(trim($_GET['name'])) : $conn->real_escape_string($fbUser['name']);
     $photo = isset($_GET['photo']) ? $conn->real_escape_string(trim($_GET['photo'])) : $conn->real_escape_string($fbUser['picture']);
 
-    $sql = "SELECT display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays, CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password FROM user_profiles WHERE email = '$email'";
+    $sql = "SELECT display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, custom_avatar_url, preferred_languages, liked_songs, recent_plays, listening_preferences, welcome_email_sent, total_plays, CASE WHEN password_hash IS NOT NULL AND password_hash != '' THEN 1 ELSE 0 END AS has_password FROM user_profiles WHERE email = '$email'";
     $result = $conn->query($sql);
 
     if ($result && $result->num_rows > 0) {
@@ -374,6 +378,7 @@ if ($action === 'getProfile') {
             "display_name" => $row['display_name'],
             "photo_url" => $row['photo_url'] ?? null,
             "hide_profile_pic" => ((int)($row['hide_profile_pic'] ?? 0) === 1),
+            "custom_avatar_url" => (!empty($row['custom_avatar_url']) ? $row['custom_avatar_url'] : null),
             "preferred_languages" => json_decode($row['preferred_languages']),
             "liked_songs" => json_decode($row['liked_songs']),
             "recent_plays" => $recentPlays,
@@ -411,17 +416,59 @@ elseif ($action === 'updateAvatarPrivacy') {
     $data = json_decode(file_get_contents("php://input"), true) ?: [];
     $emailRaw = strtolower(trim($fbUser['email']));
     $email = $conn->real_escape_string($emailRaw);
-    $hidePic = !empty($data['hide_profile_pic']) ? 1 : 0;
+
+    $hasHide = array_key_exists('hide_profile_pic', $data);
+    $hasCustom = array_key_exists('custom_avatar_url', $data);
 
     $conn->query("INSERT INTO user_profiles (email, hide_profile_pic, preferred_languages, liked_songs, recent_plays, listening_preferences)
-                  VALUES ('$email', $hidePic, '[]', '[]', '[]', '{}')
-                  ON DUPLICATE KEY UPDATE hide_profile_pic = $hidePic");
+                  VALUES ('$email', 0, '[]', '[]', '[]', '{}')
+                  ON DUPLICATE KEY UPDATE email = VALUES(email)");
 
-    if ($hidePic === 1) {
-        @$conn->query("UPDATE gt_chat_messages SET user_avatar = NULL WHERE LOWER(TRIM(user_email)) = '$email'");
+    $sets = [];
+    if ($hasHide) {
+        $hideVal = !empty($data['hide_profile_pic']) ? 1 : 0;
+        $sets[] = "hide_profile_pic = $hideVal";
+    }
+    if ($hasCustom) {
+        $rawCustom = trim((string)($data['custom_avatar_url'] ?? ''));
+        if ($rawCustom === '') {
+            $sets[] = "custom_avatar_url = NULL";
+        } elseif (strlen($rawCustom) <= 500 && preg_match('/^https?:\/\/[^\s"\'<>()\\\\]+$/i', $rawCustom) === 1) {
+            $escCustom = $conn->real_escape_string($rawCustom);
+            $sets[] = "custom_avatar_url = '$escCustom'";
+        } else {
+            http_response_code(400);
+            echo json_encode(["status" => "error", "message" => "Invalid avatar URL. Use an http:// or https:// image link."]);
+            exit;
+        }
+    }
+    if (!empty($sets)) {
+        $conn->query("UPDATE user_profiles SET " . implode(', ', $sets) . " WHERE LOWER(email) = '$email'");
     }
 
-    echo json_encode(["status" => "success", "hide_profile_pic" => ($hidePic === 1)]);
+    $curRes = $conn->query("SELECT COALESCE(hide_profile_pic, 0) AS hide_profile_pic, custom_avatar_url, photo_url FROM user_profiles WHERE LOWER(email) = '$email' LIMIT 1");
+    $curRow = $curRes ? $curRes->fetch_assoc() : null;
+    $isHidden = $curRow && ((int)($curRow['hide_profile_pic'] ?? 0) === 1);
+    $curCustom = ($curRow && !empty($curRow['custom_avatar_url'])) ? (string)$curRow['custom_avatar_url'] : null;
+    $curPhoto = ($curRow && !empty($curRow['photo_url'])) ? (string)$curRow['photo_url'] : null;
+
+    if ($isHidden) {
+        @$conn->query("UPDATE gt_chat_messages SET user_avatar = NULL WHERE LOWER(TRIM(user_email)) = '$email'");
+    } else {
+        $effectiveAvatar = $curCustom ?: $curPhoto;
+        if ($effectiveAvatar !== null && $effectiveAvatar !== '') {
+            $escEff = $conn->real_escape_string($effectiveAvatar);
+            @$conn->query("UPDATE gt_chat_messages SET user_avatar = '$escEff' WHERE LOWER(TRIM(user_email)) = '$email'");
+        } else {
+            @$conn->query("UPDATE gt_chat_messages SET user_avatar = NULL WHERE LOWER(TRIM(user_email)) = '$email'");
+        }
+    }
+
+    echo json_encode([
+        "status" => "success",
+        "hide_profile_pic" => $isHidden,
+        "custom_avatar_url" => $curCustom,
+    ]);
     exit;
 }
 elseif ($action === 'updateProfile') {
@@ -620,7 +667,7 @@ elseif ($action === 'leaderboard') {
         header_remove("CDN-Cache-Control");
     }
 
-    $topSql = "SELECT email, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays, liked_songs
+    $topSql = "SELECT email, display_name, photo_url, custom_avatar_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays, liked_songs
                FROM user_profiles
                WHERE COALESCE(total_plays, 0) > 0 AND COALESCE(is_closed, 0) = 0
                ORDER BY total_plays DESC, email ASC
@@ -652,7 +699,7 @@ elseif ($action === 'leaderboard') {
             $leaders[] = [
                 'rank' => $rank,
                 'name' => $rawName,
-                'photo_url' => ((int)($row['hide_profile_pic'] ?? 0) === 1) ? null : ($row['photo_url'] ?: null),
+                'photo_url' => ((int)($row['hide_profile_pic'] ?? 0) === 1) ? null : (!empty($row['custom_avatar_url']) ? $row['custom_avatar_url'] : ($row['photo_url'] ?: null)),
                 'total_plays' => $plays,
                 'liked_count' => $likedCount,
                 'uid' => substr(hash('sha256', $emailLower), 0, 12),

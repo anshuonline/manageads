@@ -590,28 +590,40 @@ function chat_ensure_hide_pic_column(mysqli $conn) {
     static $checked = false;
     if ($checked) return;
     $checked = true;
-    $marker = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_user_hidepic_v1_' . md5(__DIR__);
+    $marker = rtrim(sys_get_temp_dir(), '/\\') . DIRECTORY_SEPARATOR . 'gt_user_avatar_prefs_v2_' . md5(__DIR__);
     if (@file_exists($marker)) return;
-    $res = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_profile_pic'");
-    if ($res && $res->num_rows > 0) {
-        @file_put_contents($marker, '1');
-        return;
+    $ok1 = true;
+    $ok2 = true;
+    $res1 = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'hide_profile_pic'");
+    if (!$res1 || $res1->num_rows === 0) {
+        $ok1 = (bool)@$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
     }
-    $ok = @$conn->query("ALTER TABLE user_profiles ADD COLUMN hide_profile_pic TINYINT(1) NOT NULL DEFAULT 0");
-    if ($ok) @file_put_contents($marker, '1');
+    $res2 = @$conn->query("SHOW COLUMNS FROM user_profiles LIKE 'custom_avatar_url'");
+    if (!$res2 || $res2->num_rows === 0) {
+        $ok2 = (bool)@$conn->query("ALTER TABLE user_profiles ADD COLUMN custom_avatar_url VARCHAR(500) DEFAULT NULL");
+    }
+    if ($ok1 && $ok2) @file_put_contents($marker, '1');
 }
 
-function chat_get_hidden_avatar_emails(mysqli $conn) {
+function chat_get_avatar_prefs_map(mysqli $conn) {
     chat_ensure_hide_pic_column($conn);
     $hidden = [];
-    $res = @$conn->query("SELECT LOWER(TRIM(email)) AS em FROM user_profiles WHERE hide_profile_pic = 1");
+    $custom = [];
+    $res = @$conn->query("SELECT LOWER(TRIM(email)) AS em, COALESCE(hide_profile_pic, 0) AS hide_pic, custom_avatar_url
+                          FROM user_profiles
+                          WHERE hide_profile_pic = 1 OR (custom_avatar_url IS NOT NULL AND custom_avatar_url != '')");
     if ($res) {
         while ($r = $res->fetch_assoc()) {
             $em = (string)($r['em'] ?? '');
-            if ($em !== '') $hidden[$em] = true;
+            if ($em === '') continue;
+            if ((int)($r['hide_pic'] ?? 0) === 1) {
+                $hidden[$em] = true;
+            } elseif (!empty($r['custom_avatar_url'])) {
+                $custom[$em] = (string)$r['custom_avatar_url'];
+            }
         }
     }
-    return $hidden;
+    return [$hidden, $custom];
 }
 
 function chat_get_or_create_public_id(mysqli $conn, $email, $fallbackSeed = '') {
@@ -688,7 +700,7 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
 
     $uRow = null;
     if ($resolvedPublicId !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, custom_avatar_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
                                          DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(public_id) = LOWER(?) LIMIT 1");
         if ($uStmt) {
@@ -719,7 +731,7 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     }
 
     if (!$uRow && $email !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, custom_avatar_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
                                          DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
         if ($uStmt) {
@@ -729,7 +741,7 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
             $uStmt->close();
         }
     } elseif (!$uRow && $nameQuery !== '') {
-        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
+        $uStmt = @$conn->prepare("SELECT email, public_id, display_name, photo_url, custom_avatar_url, COALESCE(hide_profile_pic, 0) AS hide_profile_pic, COALESCE(total_plays, 0) AS total_plays,
                                          DATE_FORMAT(created_at, '%Y-%m-%dT%H:%i:%s+05:30') AS created_at
                                   FROM user_profiles WHERE LOWER(display_name) = LOWER(?) LIMIT 1");
         if ($uStmt) {
@@ -743,10 +755,37 @@ if ($action === 'user_profile' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     if ($uRow) {
         if (!empty($uRow['display_name'])) $name = $uRow['display_name'];
         $hideProfilePic = ((int)($uRow['hide_profile_pic'] ?? 0) === 1);
+        $customAvatarUrl = !empty($uRow['custom_avatar_url']) ? trim((string)$uRow['custom_avatar_url']) : '';
         if ($hideProfilePic) {
             $avatar = null;
-        } elseif (!empty($uRow['photo_url'])) {
-            $avatar = $uRow['photo_url'];
+        } elseif ($customAvatarUrl !== '') {
+            $avatar = $customAvatarUrl;
+        } else {
+            // Legacy fallback: pick latest non-Google custom avatar already sent in chat
+            $lookupAvEmail = !empty($uRow['email']) ? trim((string)$uRow['email']) : $email;
+            $legacyCustom = '';
+            if ($lookupAvEmail !== '') {
+                $avStmt = @$conn->prepare("SELECT user_avatar FROM gt_chat_messages
+                                           WHERE LOWER(TRIM(user_email)) = LOWER(?)
+                                             AND is_deleted = 0
+                                             AND user_avatar IS NOT NULL AND user_avatar != ''
+                                           ORDER BY id DESC LIMIT 1");
+                if ($avStmt) {
+                    $avStmt->bind_param("s", $lookupAvEmail);
+                    $avStmt->execute();
+                    $avRow = $avStmt->get_result()->fetch_assoc();
+                    $avStmt->close();
+                    $cand = trim((string)($avRow['user_avatar'] ?? ''));
+                    if ($cand !== '' && preg_match('/^https?:\/\//i', $cand) === 1 && stripos($cand, 'googleusercontent.com') === false) {
+                        $legacyCustom = $cand;
+                    }
+                }
+            }
+            if ($legacyCustom !== '') {
+                $avatar = $legacyCustom;
+            } elseif (!empty($uRow['photo_url'])) {
+                $avatar = $uRow['photo_url'];
+            }
         }
         if (!empty($uRow['created_at'])) $joinedAt = $uRow['created_at'];
         $songsPlayed = intval($uRow['total_plays'] ?? 0);
@@ -828,7 +867,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
     $limit    = min(100, max(1, intval($_GET['limit'] ?? 50)));
 
     $badgeMap = function_exists('gt_badge_get_active_map') ? gt_badge_get_active_map($conn) : [];
-    $hiddenAvatarEmails = chat_get_hidden_avatar_emails($conn);
+    [$hiddenAvatarEmails, $customAvatarsByEmail] = chat_get_avatar_prefs_map($conn);
 
     if ($before_id > 0) {
         $stmt = $conn->prepare("SELECT id, user_uid, user_name, user_avatar, user_email, message,
@@ -871,6 +910,8 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $emLower = strtolower(trim((string)($row['user_email'] ?? '')));
         if ($emLower !== '' && isset($hiddenAvatarEmails[$emLower])) {
             $row['user_avatar'] = null;
+        } elseif ($emLower !== '' && isset($customAvatarsByEmail[$emLower])) {
+            $row['user_avatar'] = $customAvatarsByEmail[$emLower];
         }
         $row['user_badge'] = ($emLower !== '' && isset($badgeMap[$emLower])) ? $badgeMap[$emLower] : null;
         unset($row['reactions_json']);
@@ -967,7 +1008,7 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $email    = clean_text($data['user_email'] ?? '', 191);
     if ($email !== '') {
         chat_ensure_hide_pic_column($conn);
-        $hpStmt = @$conn->prepare("SELECT hide_profile_pic FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
+        $hpStmt = @$conn->prepare("SELECT hide_profile_pic, custom_avatar_url FROM user_profiles WHERE LOWER(email) = LOWER(?) LIMIT 1");
         if ($hpStmt) {
             $hpStmt->bind_param("s", $email);
             $hpStmt->execute();
@@ -975,6 +1016,8 @@ if ($action === 'messages' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $hpStmt->close();
             if ($hpRow && (int)($hpRow['hide_profile_pic'] ?? 0) === 1) {
                 $avatar = '';
+            } elseif ($hpRow && !empty($hpRow['custom_avatar_url'])) {
+                $avatar = clean_text((string)$hpRow['custom_avatar_url'], 500);
             }
         }
     }
