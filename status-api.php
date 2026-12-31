@@ -35,7 +35,7 @@ $conn->set_charset("utf8mb4");
 define('GT_STATUS_MAX_IMAGE_BYTES', 20480); // Strict 20 KB cap
 define('GT_STATUS_MAX_RAW_BYTES', 512000);  // Reject absurd base64 payloads early
 define('GT_STATUS_TTL_HOURS', 24);          // Auto-delete after 24 hours
-define('GT_STATUS_MAX_CLIP_SEC', 15);       // Max 15s music duration
+define('GT_STATUS_MAX_CLIP_SEC', 30);       // Max 30s music/video clip duration
 define('GT_STATUS_MIN_CLIP_SEC', 5);        // Min 5s music duration
 define('GT_STATUS_MAX_PER_USER', 10);       // Prevent spam flooding
 define('GT_STATUS_UPLOAD_DIR', __DIR__ . '/uploads/status/');
@@ -89,18 +89,33 @@ function status_ensure_upload_dir() {
             return false;
         }
     }
-    // Block script execution inside uploads/status/ + enable 24h immutable Cloudflare CDN cache for ≤20KB photos
+    // Block script execution inside uploads/status/ + nosniff + 24h immutable Cloudflare CDN cache for ≤20KB photos
     $htaccess = $dir . '.htaccess';
-    $marker = '# GT-STATUS-CF-CACHE-V2';
+    $marker = '# GT-STATUS-CF-CACHE-V3';
     $existing = is_file($htaccess) ? (string)@file_get_contents($htaccess) : '';
     if (strpos($existing, $marker) === false) {
         $rules = $marker . "\n"
             . "Options -Indexes -ExecCGI\n"
-            . "<FilesMatch \"\\.(php|phtml|php3|php4|php5|php7|php8|phar|pl|py|cgi|sh|exe|html|htm|svg)$\">\n"
-            . "  Order Allow,Deny\n"
-            . "  Deny from all\n"
+            . "<IfModule mod_php.c>\n"
+            . "  php_flag engine off\n"
+            . "</IfModule>\n"
+            . "<IfModule mod_php7.c>\n"
+            . "  php_flag engine off\n"
+            . "</IfModule>\n"
+            . "<IfModule mod_php8.c>\n"
+            . "  php_flag engine off\n"
+            . "</IfModule>\n"
+            . "<FilesMatch \"\\.(php|phtml|php3|php4|php5|php7|php8|phar|pl|py|cgi|sh|exe|html|htm|svg|js|mjs|xml)$\">\n"
+            . "  <IfModule mod_authz_core.c>\n"
+            . "    Require all denied\n"
+            . "  </IfModule>\n"
+            . "  <IfModule !mod_authz_core.c>\n"
+            . "    Order Allow,Deny\n"
+            . "    Deny from all\n"
+            . "  </IfModule>\n"
             . "</FilesMatch>\n"
             . "<IfModule mod_headers.c>\n"
+            . "  Header always set X-Content-Type-Options \"nosniff\"\n"
             . "  <FilesMatch \"\\.(webp|jpg|jpeg|png)$\">\n"
             . "    Header set Cache-Control \"public, max-age=86400, immutable\"\n"
             . "    Header set Cloudflare-CDN-Cache-Control \"max-age=86400\"\n"
@@ -147,7 +162,7 @@ function status_ensure_tables(mysqli $conn) {
         user_name VARCHAR(100) NOT NULL,
         user_avatar VARCHAR(500) NULL,
         user_email VARCHAR(191) NULL,
-        media_type ENUM('text', 'image') NOT NULL DEFAULT 'text',
+        media_type ENUM('text', 'image', 'youtube') NOT NULL DEFAULT 'text',
         text_content VARCHAR(280) NULL,
         text_font VARCHAR(32) NOT NULL DEFAULT 'modern',
         text_color VARCHAR(16) NOT NULL DEFAULT '#FFFFFF',
@@ -226,6 +241,7 @@ function status_ensure_tables(mysqli $conn) {
     @$conn->query($sql4);
     @$conn->query($sql5);
     // Ensure newer columns exist on upgrades
+    @$conn->query("ALTER TABLE gt_statuses MODIFY COLUMN media_type ENUM('text', 'image', 'youtube') NOT NULL DEFAULT 'text'");
     @$conn->query("ALTER TABLE gt_statuses ADD COLUMN is_official TINYINT(1) NOT NULL DEFAULT 0");
     @$conn->query("ALTER TABLE gt_statuses ADD COLUMN like_count INT UNSIGNED NOT NULL DEFAULT 0");
     @$conn->query("ALTER TABLE gt_status_views ADD COLUMN viewer_name VARCHAR(100) NULL");
@@ -418,8 +434,15 @@ function status_try_gd_compress_under_20kb($binary) {
     if (!$img) return null;
     $origW = imagesx($img);
     $origH = imagesy($img);
-    $maxSides = [600, 480, 380, 300, 240, 200];
-    $qualities = [68, 56, 44, 34, 24];
+    if ($origW < 1 || $origH < 1 || $origW > 2048 || $origH > 2048 || ($origW * $origH) > 4194304) {
+        imagedestroy($img);
+        return null;
+    }
+
+    // Re-encode starting at high quality so already-small <=20KB images stay sharp
+    // while EXIF metadata, polyglot payloads, and trailing bytes are 100% stripped.
+    $maxSides = [720, 600, 480, 380, 300, 240, 200];
+    $qualities = [84, 76, 68, 56, 44, 34, 24];
 
     foreach ($maxSides as $maxSide) {
         $scale = min(1.0, $maxSide / max(1, max($origW, $origH)));
@@ -454,6 +477,59 @@ function status_try_gd_compress_under_20kb($binary) {
     }
     imagedestroy($img);
     return null;
+}
+
+/**
+ * Advanced image security validation + mandatory re-encoding:
+ *  1. Magic-byte check via getimagesizefromstring()
+ *  2. Cross-check MIME via finfo_buffer() (when fileinfo extension is enabled)
+ *  3. Pixel dimension cap (<= 2048x2048 / 4MP) to block decompression bombs
+ *  4. Mandatory GD truecolor re-encode to strip EXIF metadata & polyglot payloads
+ */
+function status_sanitize_and_validate_image($binary) {
+    $mimeMap = [
+        'image/webp' => 'webp',
+        'image/jpeg' => 'jpg',
+        'image/png' => 'png',
+    ];
+    $info = @getimagesizefromstring($binary);
+    if (!$info || empty($info['mime'])) {
+        status_respond(400, ["status" => "error", "message" => "Uploaded file is not a valid image."]);
+    }
+    $mime = strtolower((string)$info['mime']);
+    if (!isset($mimeMap[$mime])) {
+        status_respond(400, ["status" => "error", "message" => "Unsupported image type. Only JPG, PNG, and WebP are allowed."]);
+    }
+    $w = (int)($info[0] ?? 0);
+    $h = (int)($info[1] ?? 0);
+    if ($w < 1 || $h < 1 || $w > 2048 || $h > 2048 || ($w * $h) > 4194304) {
+        status_respond(400, ["status" => "error", "message" => "Image dimensions are invalid or too large."]);
+    }
+    if (function_exists('finfo_open')) {
+        $finfo = @finfo_open(FILEINFO_MIME_TYPE);
+        if ($finfo) {
+            $detected = strtolower((string)@finfo_buffer($finfo, $binary));
+            @finfo_close($finfo);
+            if ($detected !== '' && !isset($mimeMap[$detected])) {
+                status_respond(400, ["status" => "error", "message" => "File signature mismatch. Upload rejected."]);
+            }
+        }
+    }
+
+    // Always re-encode through GD when available to destroy polyglot / EXIF payloads
+    if (function_exists('imagecreatefromstring')) {
+        $clean = status_try_gd_compress_under_20kb($binary);
+        if ($clean === null) {
+            status_respond(400, ["status" => "error", "message" => "Image could not be safely processed under 20 KB."]);
+        }
+        return $clean;
+    }
+
+    // Fallback when GD is unavailable: still enforce strict <= 20 KB cap
+    if (strlen($binary) > GT_STATUS_MAX_IMAGE_BYTES) {
+        status_respond(400, ["status" => "error", "message" => "Image must be compressed under 20 KB."]);
+    }
+    return ["bytes" => $binary, "ext" => $mimeMap[$mime]];
 }
 
 // Verify caller identity (Firebase ID token preferred, fallback email+password_hash or verified client uid)
@@ -759,11 +835,12 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         status_respond(429, ["status" => "error", "message" => "Maximum " . GT_STATUS_MAX_PER_USER . " active statuses allowed per 24 hours. Delete an older status first."]);
     }
 
-    $mediaType = ($data['media_type'] ?? 'text') === 'image' ? 'image' : 'text';
-    $textContent = status_clean_text($data['text_content'] ?? '', 280);
+    $rawMediaType = strtolower(trim((string)($data['media_type'] ?? 'text')));
+    $mediaType = in_array($rawMediaType, ['text', 'image', 'youtube'], true) ? $rawMediaType : 'text';
+    $textContent = $mediaType === 'youtube' ? '' : status_clean_text($data['text_content'] ?? '', 280);
 
-    // Strict link blocker
-    if (status_has_link($textContent)) {
+    // Strict link blocker (text/image captions only; youtube videoId validated strictly below)
+    if ($mediaType !== 'youtube' && status_has_link($textContent)) {
         status_respond(400, ["status" => "error", "message" => "Links and URLs are not allowed in GanaTube Status."]);
     }
 
@@ -780,11 +857,11 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
     $allowedStyles = ['plain', 'highlight', 'outline'];
     $textStyle = in_array($data['text_style'] ?? 'plain', $allowedStyles, true) ? $data['text_style'] : 'plain';
 
-    $allowedColors = ['#FFFFFF', '#0A0A0A', '#F50919', '#FBBF24', '#38BDF8', '#34D399'];
+    $allowedColors = ['#FFFFFF', '#0A0A0A', '#F50919', '#FBBF24', '#38BDF8', '#34D399', '#FB923C', '#A3E635'];
     $rawColor = strtoupper(trim((string)($data['text_color'] ?? '#FFFFFF')));
     $textColor = in_array($rawColor, $allowedColors, true) ? $rawColor : '#FFFFFF';
 
-    $allowedBgs = ['amoled', 'slate', 'crimson', 'ocean', 'emerald', 'amber', 'charcoal', 'teal'];
+    $allowedBgs = ['amoled', 'slate', 'crimson', 'ocean', 'emerald', 'amber', 'charcoal', 'teal', 'cobalt', 'sunset', 'forest', 'copper'];
     $bgPreset = in_array($data['bg_preset'] ?? 'amoled', $allowedBgs, true) ? $data['bg_preset'] : 'amoled';
 
     // Handle Image Upload (NO Video, strictly <= 20 KB)
@@ -808,31 +885,10 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($binary === false || strlen($binary) === 0) {
             status_respond(400, ["status" => "error", "message" => "Invalid image encoding."]);
         }
-        // Magic-byte verification (prevents disguised video/HTML/PHP files)
-        $info = @getimagesizefromstring($binary);
-        if (!$info || empty($info['mime'])) {
-            status_respond(400, ["status" => "error", "message" => "Uploaded file is not a valid image."]);
-        }
-        $mimeMap = [
-            'image/webp' => 'webp',
-            'image/jpeg' => 'jpg',
-            'image/png' => 'png',
-        ];
-        $mime = strtolower($info['mime']);
-        if (!isset($mimeMap[$mime])) {
-            status_respond(400, ["status" => "error", "message" => "Unsupported image type. Only JPG, PNG, and WebP are allowed."]);
-        }
-
-        $finalExt = $mimeMap[$mime];
-        $finalBytes = $binary;
-        if (strlen($finalBytes) > GT_STATUS_MAX_IMAGE_BYTES) {
-            $recompressed = status_try_gd_compress_under_20kb($binary);
-            if ($recompressed === null) {
-                status_respond(400, ["status" => "error", "message" => "Image must be compressed under 20 KB."]);
-            }
-            $finalBytes = $recompressed['bytes'];
-            $finalExt = $recompressed['ext'];
-        }
+        // Advanced magic-byte + finfo + dimension cap + mandatory GD re-encode
+        $sanitized = status_sanitize_and_validate_image($binary);
+        $finalBytes = $sanitized['bytes'];
+        $finalExt = $sanitized['ext'];
 
         if (!status_ensure_upload_dir()) {
             status_respond(500, ["status" => "error", "message" => "Server could not prepare status upload folder."]);
@@ -865,6 +921,9 @@ if ($action === 'create' && $_SERVER['REQUEST_METHOD'] === 'POST') {
             $maxStart = $songDuration > $songClipSec ? ($songDuration - $songClipSec) : 0;
             $songStartSec = max(0, min($maxStart > 0 ? $maxStart : 3600, (int)($data['song']['startSec'] ?? 0)));
         }
+    }
+    if ($mediaType === 'youtube' && !$songVideoId) {
+        status_respond(400, ["status" => "error", "message" => "Please paste a valid YouTube video URL first."]);
     }
 
     $isPrivate = !empty($data['is_private']) ? 1 : 0;
@@ -1443,22 +1502,9 @@ if ($action === 'admin_create_official' && $_SERVER['REQUEST_METHOD'] === 'POST'
         if ($binary === false || strlen($binary) === 0) {
             status_respond(400, ["status" => "error", "message" => "Invalid image encoding."]);
         }
-        $info = @getimagesizefromstring($binary);
-        $mimeMap = ['image/webp' => 'webp', 'image/jpeg' => 'jpg', 'image/png' => 'png'];
-        $mime = strtolower($info['mime'] ?? '');
-        if (!$info || !isset($mimeMap[$mime])) {
-            status_respond(400, ["status" => "error", "message" => "Uploaded file is not a valid image."]);
-        }
-        $finalExt = $mimeMap[$mime];
-        $finalBytes = $binary;
-        if (strlen($finalBytes) > GT_STATUS_MAX_IMAGE_BYTES) {
-            $recompressed = status_try_gd_compress_under_20kb($binary);
-            if ($recompressed === null) {
-                status_respond(400, ["status" => "error", "message" => "Image must be compressed under 20 KB."]);
-            }
-            $finalBytes = $recompressed['bytes'];
-            $finalExt = $recompressed['ext'];
-        }
+        $sanitized = status_sanitize_and_validate_image($binary);
+        $finalBytes = $sanitized['bytes'];
+        $finalExt = $sanitized['ext'];
         if (!status_ensure_upload_dir()) {
             status_respond(500, ["status" => "error", "message" => "Could not prepare upload folder."]);
         }
@@ -1489,6 +1535,9 @@ if ($action === 'admin_create_official' && $_SERVER['REQUEST_METHOD'] === 'POST'
             $maxStart = $songDuration > $songClipSec ? ($songDuration - $songClipSec) : 0;
             $songStartSec = max(0, min($maxStart > 0 ? $maxStart : 3600, (int)($data['song']['startSec'] ?? 0)));
         }
+    }
+    if ($mediaType === 'youtube' && !$songVideoId) {
+        status_respond(400, ["status" => "error", "message" => "Please paste a valid YouTube video URL first."]);
     }
 
     $officialUid = 'ganatube_official';
