@@ -13,6 +13,39 @@ if (isset($_SERVER['REQUEST_METHOD']) && $_SERVER['REQUEST_METHOD'] === 'OPTIONS
 
 $action = isset($_GET['action']) ? $_GET['action'] : '';
 
+// Fast early exit for public app update prompt check (no DB connection needed)
+if ($action === 'getAppUpdatePrompt') {
+    header("Cache-Control: no-store, no-cache, must-revalidate, max-age=0");
+    header("Pragma: no-cache");
+    $promptFile = __DIR__ . '/app-update-prompt.json';
+    $data = null;
+    if (file_exists($promptFile)) {
+        $raw = @file_get_contents($promptFile);
+        $decoded = $raw ? json_decode($raw, true) : null;
+        if (is_array($decoded)) {
+            $data = $decoded;
+        }
+    }
+    if (!$data) {
+        $data = [
+            'active' => false,
+            'version' => '',
+            'message' => 'New update available',
+            'triggered_at' => null,
+            'triggered_by' => null
+        ];
+    }
+    echo json_encode([
+        'status' => 'success',
+        'active' => !empty($data['active']),
+        'version' => (string)($data['version'] ?? ''),
+        'message' => (string)($data['message'] ?? 'New update available'),
+        'triggered_at' => $data['triggered_at'] ?? null,
+        'triggered_by' => $data['triggered_by'] ?? null
+    ]);
+    exit();
+}
+
 // Fast early exit for disabled endpoints (bypasses DB connection completely)
 if (in_array($action, ['recordPlay', 'recordTime', 'recordSearch', 'recordSearchClick', 'recordSearchPlay', 'recordGuestPing'], true)) {
     echo json_encode(['status' => 'success', 'disabled' => true]);
@@ -2451,6 +2484,72 @@ elseif ($action === 'adminReactivateAccount') {
         'message' => 'Account reactivated successfully for ' . $targetEmail,
         'email_sent' => $emailSent
     ]);
+    exit();
+}
+
+elseif ($action === 'triggerAppUpdatePrompt') {
+    $pwd = trim($input['pwd'] ?? ($_GET['pwd'] ?? ''));
+    $authInfo = verifyAdminAuthWithDetails($conn, $pwd);
+    if (!$authInfo) {
+        returnError("Unauthorized: Admin password required");
+    }
+
+    $message = trim((string)($input['message'] ?? 'New update available'));
+    if ($message === '') {
+        $message = 'New update available';
+    }
+    if (mb_strlen($message) > 120) {
+        $message = mb_substr($message, 0, 120);
+    }
+
+    $version = strval((int)round(microtime(true) * 1000));
+    $payload = [
+        'active' => true,
+        'version' => $version,
+        'message' => $message,
+        'triggered_at' => date('Y-m-d H:i:s'),
+        'triggered_by' => (string)($authInfo['user_label'] ?? 'Admin')
+    ];
+
+    $promptFile = __DIR__ . '/app-update-prompt.json';
+    if (@file_put_contents($promptFile, json_encode($payload, JSON_PRETTY_PRINT)) === false) {
+        returnError("Failed to save update prompt state");
+    }
+
+    echo json_encode(array_merge(['status' => 'success'], $payload));
+    exit();
+}
+
+elseif ($action === 'disableAppUpdatePrompt') {
+    $pwd = trim($input['pwd'] ?? ($_GET['pwd'] ?? ''));
+    $authInfo = verifyAdminAuthWithDetails($conn, $pwd);
+    if (!$authInfo) {
+        returnError("Unauthorized: Admin password required");
+    }
+
+    $promptFile = __DIR__ . '/app-update-prompt.json';
+    $existing = [];
+    if (file_exists($promptFile)) {
+        $raw = @file_get_contents($promptFile);
+        $decoded = $raw ? json_decode($raw, true) : null;
+        if (is_array($decoded)) $existing = $decoded;
+    }
+
+    $payload = [
+        'active' => false,
+        'version' => (string)($existing['version'] ?? ''),
+        'message' => (string)($existing['message'] ?? 'New update available'),
+        'triggered_at' => $existing['triggered_at'] ?? null,
+        'triggered_by' => $existing['triggered_by'] ?? null,
+        'disabled_at' => date('Y-m-d H:i:s'),
+        'disabled_by' => (string)($authInfo['user_label'] ?? 'Admin')
+    ];
+
+    if (@file_put_contents($promptFile, json_encode($payload, JSON_PRETTY_PRINT)) === false) {
+        returnError("Failed to update prompt state");
+    }
+
+    echo json_encode(array_merge(['status' => 'success'], $payload));
     exit();
 }
 
