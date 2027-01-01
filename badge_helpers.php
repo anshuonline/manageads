@@ -144,33 +144,26 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
         return '#' . $h;
     }
 
+    function gt_badge_sanitize_bg(string $raw, string $accentColor): string {
+        $val = trim($raw);
+        if ($val === '') {
+            return gt_badge_hex_to_soft_rgba($accentColor, 0.14);
+        }
+        $hex = gt_badge_sanitize_color($val, '');
+        if ($hex !== '') {
+            return $hex;
+        }
+        if (preg_match('/^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/i', $val)) {
+            return $val;
+        }
+        return gt_badge_hex_to_soft_rgba($accentColor, 0.14);
+    }
+
     /**
-     * Rejects pink/purple hues (270..345 deg with noticeable saturation) to enforce GanaTube UI rules.
+     * Pink/purple restriction removed per admin request.
      */
     function gt_badge_is_forbidden_pink_purple(string $hex): bool {
-        $clean = ltrim(gt_badge_sanitize_color($hex, '#F50919'), '#');
-        $r = hexdec(substr($clean, 0, 2)) / 255.0;
-        $g = hexdec(substr($clean, 2, 2)) / 255.0;
-        $b = hexdec(substr($clean, 4, 2)) / 255.0;
-        $max = max($r, $g, $b);
-        $min = min($r, $g, $b);
-        $delta = $max - $min;
-        if ($delta < 0.12 || $max < 0.2) {
-            return false; // Neutral/gray/white/black
-        }
-        $sat = $delta / $max;
-        if ($sat < 0.25) {
-            return false;
-        }
-        if ($max === $r) {
-            $hue = 60 * fmod((($g - $b) / $delta), 6);
-        } elseif ($max === $g) {
-            $hue = 60 * ((($b - $r) / $delta) + 2);
-        } else {
-            $hue = 60 * ((($r - $g) / $delta) + 4);
-        }
-        if ($hue < 0) $hue += 360;
-        return ($hue >= 260 && $hue <= 340);
+        return false;
     }
 
     function gt_badge_cache_path(): string {
@@ -281,6 +274,12 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
                 if (!isset($colInfo['text_color'])) {
                     @$conn->query("ALTER TABLE gt_badges ADD COLUMN text_color VARCHAR(16) NULL DEFAULT NULL");
                 }
+                if (!isset($colInfo['season'])) {
+                    @$conn->query("ALTER TABLE gt_badges ADD COLUMN season VARCHAR(40) NULL DEFAULT NULL");
+                }
+                if (!isset($colInfo['category'])) {
+                    @$conn->query("ALTER TABLE gt_badges ADD COLUMN category VARCHAR(40) NULL DEFAULT NULL");
+                }
                 $iconLen = 0;
                 if (isset($colInfo['icon']['Type']) && preg_match('/\((\d+)\)/', (string)$colInfo['icon']['Type'], $im)) {
                     $iconLen = (int)$im[1];
@@ -363,6 +362,8 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
             'text_color' => $style['text_color'] ?? '',
             'color' => (string)($badgeRow['color'] ?? '#F50919'),
             'bg_color' => (string)($badgeRow['bg_color'] ?? 'rgba(245, 9, 25, 0.14)'),
+            'season' => (string)($badgeRow['season'] ?? ''),
+            'category' => (string)($badgeRow['category'] ?? ''),
             'badge_type' => (string)($badgeRow['badge_type'] ?? 'manual'),
             'rank_year' => $badgeRow['rank_year'] !== null ? (int)$badgeRow['rank_year'] : null,
             'rank_limit' => $badgeRow['rank_limit'] !== null ? (int)$badgeRow['rank_limit'] : null,
@@ -597,6 +598,8 @@ if (!defined('GT_BADGE_HELPERS_LOADED')) {
                 'text_color' => $b['text_color'] ?? '',
                 'color' => $b['color'],
                 'bg_color' => $b['bg_color'],
+                'season' => $b['season'] ?? '',
+                'category' => $b['category'] ?? '',
                 'badge_type' => $b['badge_type'],
                 'rank_year' => $b['rank_year'],
                 'rank_limit' => $b['rank_limit'],
